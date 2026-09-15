@@ -1,4 +1,7 @@
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
+
+from backend.database.connection import get_connection
+from backend.schemas.anamnesis import AnamnesisAnswer
 
 
 router = APIRouter(
@@ -7,41 +10,90 @@ router = APIRouter(
 )
 
 
-@router.post("/")
-async def create_conversation():
+@router.post("/{conversation_id}/answers")
+async def save_anamnesis_answer(
+    conversation_id: int,
+    answer: AnamnesisAnswer
+):
+    connection = get_connection()
+    cursor = connection.cursor()
+
+    # Prüfen, ob Conversation existiert
+    cursor.execute(
+        """
+        SELECT id
+        FROM conversations
+        WHERE id = ?
+        """,
+        (conversation_id,)
+    )
+
+    conversation = cursor.fetchone()
+
+    if conversation is None:
+        connection.close()
+        raise HTTPException(
+            status_code=404,
+            detail="Conversation not found"
+        )
+
+    # Antwort speichern
+    cursor.execute(
+        """
+        INSERT INTO messages (
+            conversation_id,
+            role,
+            content
+        )
+        VALUES (?, ?, ?)
+        """,
+        (
+            conversation_id,
+            "user",
+            answer.answer
+        )
+    )
+
+    connection.commit()
+
+    message_id = cursor.lastrowid
+
+    connection.close()
+
     return {
-        "message": "Create conversation endpoint"
-    }
-
-
-@router.get("/{conversation_id}")
-async def get_conversation(conversation_id: int):
-    return {
-        "message": "Get conversation endpoint",
-        "conversation_id": conversation_id
-    }
-
-
-@router.get("/{conversation_id}/messages")
-async def get_messages(conversation_id: int):
-    return {
-        "message": "Get conversation messages endpoint",
+        "message_id": message_id,
         "conversation_id": conversation_id,
-        "data": []
+        "question_id": answer.question_id,
+        "answer": answer.answer
     }
 
 
-@router.post("/{conversation_id}/messages")
-async def create_message(conversation_id: int):
-    return {
-        "message": "Create message endpoint",
-        "conversation_id": conversation_id
-    }
+@router.get("/{conversation_id}/answers")
+async def get_anamnesis_answers(conversation_id: int):
 
+    connection = get_connection()
+    cursor = connection.cursor()
 
-@router.post("/{conversation_id}/assess")
-async def assess_conversation(conversation_id: int):
-    return {
-        "message": "Conversation assessment endpoint",
-        "conversation_id": conversation_id
-    }
+    cursor.execute(
+        """
+        SELECT id, role, content, created_at
+        FROM messages
+        WHERE conversation_id = ?
+        ORDER BY id
+        """,
+        (conversation_id,)
+    )
+
+    rows = cursor.fetchall()
+
+    connection.close()
+
+    return [
+        {
+            "id": row[0],
+            "role": row[1],
+            "answer": row[2],
+            "created_at": row[3]
+        }
+        for row in rows
+    ]

@@ -9,6 +9,12 @@ def create_tables():
         """
         CREATE TABLE IF NOT EXISTS users (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
+            age INTEGER,
+            gender TEXT,
+            occupation TEXT,
+            employment_status TEXT,
+            education TEXT,
+            relationship_status TEXT,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
 
@@ -50,6 +56,7 @@ def create_tables():
         CREATE TABLE IF NOT EXISTS messages (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             conversation_id INTEGER NOT NULL,
+            question_id INTEGER,
             role TEXT NOT NULL,
             content TEXT NOT NULL,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,

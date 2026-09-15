@@ -1,13 +1,11 @@
 from fastapi import FastAPI
 
-from backend.database.init_db import create_tables
-
 from backend.routers import life_areas
 from backend.routers import conversations
 from backend.routers import consciousness
 from backend.routers import assessments
+from backend.routers import anamnesis
 
-create_tables()
 
 app = FastAPI(
     title="Letting Go AI API",
@@ -38,3 +36,4 @@ app.include_router(life_areas.router)
 app.include_router(conversations.router)
 app.include_router(consciousness.router)
 app.include_router(assessments.router)
+app.include_router(anamnesis.router)
