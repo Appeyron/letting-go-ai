@@ -1,99 +1,156 @@
-from backend.database.connection import get_connection
+import sqlite3
 
 
-def create_tables():
-    connection = get_connection()
+# ---------------------------------------------------------
+# Database configuration
+# ---------------------------------------------------------
+
+DATABASE_PATH = "letting_go.db"
+
+
+# ---------------------------------------------------------
+# Initialize database
+# ---------------------------------------------------------
+
+def init_db():
+    """
+    Create all database tables required by the MVP.
+    """
+
+    connection = sqlite3.connect(DATABASE_PATH)
     cursor = connection.cursor()
 
-    cursor.executescript(
-        """
+    # -----------------------------------------------------
+    # Users
+    # -----------------------------------------------------
+
+    cursor.execute("""
         CREATE TABLE IF NOT EXISTS users (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             age INTEGER,
             gender TEXT,
+            country TEXT,
             occupation TEXT,
             employment_status TEXT,
             education TEXT,
             relationship_status TEXT,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        );
+        )
+    """)
 
+    # -----------------------------------------------------
+    # Life areas
+    # -----------------------------------------------------
+
+    cursor.execute("""
         CREATE TABLE IF NOT EXISTS life_areas (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT NOT NULL,
+            name TEXT NOT NULL UNIQUE,
             description TEXT
-        );
+        )
+    """)
 
-        CREATE TABLE IF NOT EXISTS consciousness_levels (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT NOT NULL,
-            score INTEGER NOT NULL,
-            description TEXT,
-            frequency TEXT
-        );
+    # -----------------------------------------------------
+    # Messages
+    # -----------------------------------------------------
 
-        CREATE TABLE IF NOT EXISTS emotional_states (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT NOT NULL,
-            description TEXT,
-            consciousness_level_id INTEGER,
-            FOREIGN KEY (consciousness_level_id)
-                REFERENCES consciousness_levels(id)
-        );
-
-        CREATE TABLE IF NOT EXISTS conversations (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL,
-            life_area_id INTEGER NOT NULL,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            FOREIGN KEY (user_id)
-                REFERENCES users(id),
-            FOREIGN KEY (life_area_id)
-                REFERENCES life_areas(id)
-        );
-
+    cursor.execute("""
         CREATE TABLE IF NOT EXISTS messages (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            conversation_id INTEGER NOT NULL,
-            question_id INTEGER,
+            user_id INTEGER,
+            life_area_id INTEGER,
             role TEXT NOT NULL,
             content TEXT NOT NULL,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            FOREIGN KEY (conversation_id)
-                REFERENCES conversations(id)
-        );
 
+            FOREIGN KEY (user_id)
+                REFERENCES users(id),
+
+            FOREIGN KEY (life_area_id)
+                REFERENCES life_areas(id)
+        )
+    """)
+
+    # -----------------------------------------------------
+    # Assessments
+    # -----------------------------------------------------
+
+    cursor.execute("""
         CREATE TABLE IF NOT EXISTS assessments (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            conversation_id INTEGER NOT NULL,
-            emotional_state_id INTEGER,
-            consciousness_level_id INTEGER,
+            user_id INTEGER,
+            life_area_id INTEGER,
+            primary_emotional_state TEXT,
+            consciousness_level INTEGER,
             confidence REAL,
-            reasoning TEXT,
+            main_evidence TEXT,
+            explanation TEXT,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            FOREIGN KEY (conversation_id)
-                REFERENCES conversations(id),
-            FOREIGN KEY (emotional_state_id)
-                REFERENCES emotional_states(id),
-            FOREIGN KEY (consciousness_level_id)
-                REFERENCES consciousness_levels(id)
-        );
 
+            FOREIGN KEY (user_id)
+                REFERENCES users(id),
+
+            FOREIGN KEY (life_area_id)
+                REFERENCES life_areas(id)
+        )
+    """)
+
+    # -----------------------------------------------------
+    # Recommendations
+    # -----------------------------------------------------
+
+    cursor.execute("""
         CREATE TABLE IF NOT EXISTS recommendations (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            assessment_id INTEGER NOT NULL,
-            title TEXT NOT NULL,
-            description TEXT,
-            target_level_id INTEGER,
+            assessment_id INTEGER,
+            current_state TEXT,
+            development_direction TEXT,
+            recommendations TEXT,
+            reflection_question TEXT,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+
             FOREIGN KEY (assessment_id)
-                REFERENCES assessments(id),
-            FOREIGN KEY (target_level_id)
-                REFERENCES consciousness_levels(id)
-        );
-        """
-    )
+                REFERENCES assessments(id)
+        )
+    """)
+
+    # -----------------------------------------------------
+    # Knowledge chunks for RAG
+    # -----------------------------------------------------
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS knowledge_chunks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            source TEXT NOT NULL,
+            title TEXT,
+            content TEXT NOT NULL,
+            embedding TEXT NOT NULL,
+            life_area TEXT,
+            emotional_state TEXT,
+            consciousness_level INTEGER,
+            target_state TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+
+    # -----------------------------------------------------
+    # Initial life area
+    # -----------------------------------------------------
+
+    cursor.execute("""
+        INSERT OR IGNORE INTO life_areas (
+            name,
+            description
+        )
+        VALUES (?, ?)
+    """, (
+        "Work",
+        "Career and professional life"
+    ))
+
+    # -----------------------------------------------------
+    # Commit changes
+    # -----------------------------------------------------
 
     connection.commit()
     connection.close()
@@ -101,5 +158,9 @@ def create_tables():
     print("Database initialized successfully.")
 
 
+# ---------------------------------------------------------
+# Main
+# ---------------------------------------------------------
+
 if __name__ == "__main__":
-    create_tables()
+    init_db()
