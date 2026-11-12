@@ -1,5 +1,6 @@
 import json
 import os
+from pathlib import Path
 import sqlite3
 from typing import Any
 
@@ -7,17 +8,20 @@ from dotenv import load_dotenv
 from openai import OpenAI
 
 
-# Load environment variables.
-load_dotenv()
+# Load the project-level .env regardless of the process working directory.
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+load_dotenv(PROJECT_ROOT / ".env")
 
 
 # ---------------------------------------------------------
 # OpenAI client
 # ---------------------------------------------------------
 
-client = OpenAI(
-    api_key=os.getenv("OPENAI_API_KEY")
-)
+def _openai_client() -> OpenAI:
+    api_key = os.getenv("OPENAI_API_KEY")
+    if not api_key:
+        raise RuntimeError("OPENAI_API_KEY is missing. Add it to the project .env file.")
+    return OpenAI(api_key=api_key)
 
 
 # ---------------------------------------------------------
@@ -228,7 +232,7 @@ def create_embedding(
     Create an embedding for the supplied text.
     """
 
-    response = client.embeddings.create(
+    response = _openai_client().embeddings.create(
         model=EMBEDDING_MODEL,
         input=text
     )
@@ -466,7 +470,7 @@ def generate_work_recommendations(
         retrieved_knowledge=retrieved_knowledge
     )
 
-    response = client.responses.create(
+    response = _openai_client().responses.create(
         model=MODEL,
         instructions=(
             "You generate concise recommendations based on "

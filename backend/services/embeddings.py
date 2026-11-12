@@ -1,17 +1,21 @@
 import os
+from pathlib import Path
 
 from dotenv import load_dotenv
 from openai import OpenAI
 
 
-# Load environment variables from .env
-load_dotenv()
+# Load the project-level .env regardless of the process working directory.
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+load_dotenv(PROJECT_ROOT / ".env")
 
 
 # OpenAI client
-client = OpenAI(
-    api_key=os.getenv("OPENAI_API_KEY")
-)
+def _client() -> OpenAI:
+    api_key = os.getenv("OPENAI_API_KEY")
+    if not api_key:
+        raise RuntimeError("OPENAI_API_KEY is missing. Add it to the project .env file.")
+    return OpenAI(api_key=api_key)
 
 
 EMBEDDING_MODEL = os.getenv(
@@ -28,7 +32,7 @@ def create_embedding(text: str) -> list[float]:
     if not text or not text.strip():
         raise ValueError("Text for embedding must not be empty.")
 
-    response = client.embeddings.create(
+    response = _client().embeddings.create(
         model=EMBEDDING_MODEL,
         input=text
     )

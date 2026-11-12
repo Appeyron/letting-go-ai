@@ -2,15 +2,19 @@
 Anamnesis routes for Letting Go AI.
 
 Flow:
-1. Select life area and enter profile + eight answers.
+1. Select life area and enter profile + eight answers, plus an optional
+   addition (Q9) with topic suggestions derived from the answers.
 2. Review saved answers and select model/prompt.
 3. Start the assessment.
+4. Answer a few follow-up questions on the result. If it does not fit,
+   add a refinement; the same model then produces the final assessment.
 """
 
+import json
 from html import escape
 
 from fastapi import APIRouter, Form, HTTPException
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
 from backend.database.connection import get_connection
 from backend.services.ai_assessment import (
@@ -22,6 +26,27 @@ from backend.services.ai_assessment import (
     QUESTION_EXAMPLES as SERVICE_QUESTION_EXAMPLES,
     analyze_work_anamnesis,
 )
+
+try:  # Optional extras; older versions of ai_assessment.py do not define them.
+    from backend.services.ai_assessment import MODEL_DESCRIPTIONS, MODEL_PRICING, MODEL_PROVIDERS
+except ImportError:
+    MODEL_DESCRIPTIONS, MODEL_PRICING, MODEL_PROVIDERS = {}, {}, {}
+
+try:  # Refinement round (feedback → final assessment); needs the new ai_assessment.py.
+    from backend.services.ai_assessment import EMOTIONAL_STATES, refine_assessment
+except ImportError:
+    EMOTIONAL_STATES, refine_assessment = [], None
+
+try:  # Topic suggestions for the optional Q9 field; needs the new ai_assessment.py.
+    from backend.services.ai_assessment import suggest_additional_topics
+except ImportError:
+    suggest_additional_topics = None
+
+ADDITIONAL_QUESTION_ID = 9  # optional free-text addition, stored next to Q1–Q8
+ADDITIONAL_QUESTION = "Anything else about this life area that the questions did not cover?"
+
+PROVIDER_LABELS = {"openai": "OpenAI", "anthropic": "Anthropic", "google": "Google"}
+DEFAULT_MODEL = "gpt-5-mini"
 from backend.services.recommendations import get_recommendations
 from backend.services.rag_integration import build_recommendations_with_rag
 
@@ -259,6 +284,14 @@ PROMPT_DESCRIPTIONS = {
 router = APIRouter(prefix="/api/anamnesis", tags=["Anamnesis"])
 
 
+def format_employment_status(value):
+    """'unemployed' → 'Unemployed'; free text after 'Other:' keeps the user's own spelling."""
+    text = str(value or "")
+    if text.lower().startswith("other:"):
+        return "Other: " + text.split(":", 1)[1].strip()
+    return text.replace("_", " ").title()
+
+
 def escape_html(value):
     return escape(str(value if value is not None else ""), quote=True)
 
@@ -309,32 +342,994 @@ def ensure_life_area(cursor, key):
     return cursor.lastrowid
 
 
+# ---------------------------------------------------------------------------
+# Visual design: Map of Consciousness (David R. Hawkins)
+# ---------------------------------------------------------------------------
+# Color bands follow the map: red (Shame–Grief) → orange (Fear–Anger)
+# → yellow (Pride/Courage) → green (Neutrality–Acceptance)
+# → blue (Reason/Love) → indigo (Joy/Peace) → violet (Enlightenment).
+BAND_COLORS = {
+    "violet": "#5b2a9e",
+    "indigo": "#2340b8",
+    "blue": "#3d7fdc",
+    "green": "#2e9a62",
+    "yellow": "#e9c51e",
+    "orange": "#ef8a1d",
+    "red": "#d42c2c",
+}
+
+# Hawkins reference value per state name (used for the feedback form and comparison).
+CONSCIOUSNESS_LEVEL_BY_NAME = {
+    "Shame": 20, "Guilt": 30, "Apathy": 50, "Grief": 75, "Fear": 100, "Desire": 125,
+    "Anger": 150, "Pride": 175, "Courage": 200, "Neutrality": 250, "Willingness": 310,
+    "Acceptance": 350, "Reason": 400, "Love": 500, "Joy": 540, "Peace": 600,
+}
+
+# (threshold, level, scale label, emotion, band) — ordered from top to bottom.
+CONSCIOUSNESS_MAP = [
+    (700, "Enlightenment", "700–1000", "Ineffable", "violet"),
+    (600, "Peace", "600", "Bliss", "indigo"),
+    (540, "Joy", "540", "Serenity", "indigo"),
+    (500, "Love", "500", "Reverence", "blue"),
+    (400, "Reason", "400", "Understanding", "blue"),
+    (350, "Acceptance", "350", "Forgiveness", "green"),
+    (310, "Willingness", "310", "Optimism", "green"),
+    (250, "Neutrality", "250", "Trust", "green"),
+    (200, "Courage", "200", "Affirmation", "yellow"),
+    (175, "Pride", "175", "Scorn", "yellow"),
+    (150, "Anger", "150", "Hate", "orange"),
+    (125, "Desire", "125", "Craving", "orange"),
+    (100, "Fear", "100", "Anxiety", "orange"),
+    (75, "Grief", "75", "Regret", "red"),
+    (50, "Apathy", "50", "Despair", "red"),
+    (30, "Guilt", "30", "Blame", "red"),
+    (20, "Shame", "20", "Humiliation", "red"),
+]
+
+PAGE_CSS = """
+:root{
+  --ink:#1e1b2e; --muted:#5f5b74; --bg:#f6f4fa; --card:#ffffff; --line:#e3dfec;
+  --violet:#5b2a9e; --indigo:#2340b8; --blue:#3d7fdc; --green:#2e9a62;
+  --yellow:#e9c51e; --orange:#ef8a1d; --red:#d42c2c;
+  --spectrum-v:linear-gradient(180deg,var(--violet) 0%,var(--indigo) 14%,var(--blue) 28%,
+    var(--green) 44%,var(--yellow) 56%,var(--orange) 72%,var(--red) 100%);
+  --spectrum-h:linear-gradient(90deg,var(--red),var(--orange),var(--yellow),
+    var(--green),var(--blue),var(--indigo),var(--violet));
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:
+  radial-gradient(1200px 500px at 100% -10%,rgba(91,42,158,.08),transparent 60%),
+  radial-gradient(900px 400px at -10% 110%,rgba(46,154,98,.07),transparent 60%),var(--bg);
+  color:var(--ink);font:16px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;min-height:100vh}
+/* Vertical spectrum on the left edge, like the arrows on the map */
+body::before{content:"";position:fixed;left:0;top:0;bottom:0;width:7px;background:var(--spectrum-v);z-index:50}
+.wrap{max-width:920px;margin:0 auto;padding:0 24px 72px}
+h1,h2,h3{font-family:Georgia,"Times New Roman",serif;line-height:1.25;color:var(--ink);font-weight:600}
+h1{font-size:clamp(1.8rem,4vw,2.6rem);margin:.2em 0 .25em;letter-spacing:-.01em}
+h2{font-size:1.32rem;margin:0 0 14px;display:flex;align-items:center;gap:12px}
+h3{font-size:1.04rem;margin:0 0 8px}
+a{color:var(--indigo)}
+
+/* Header */
+.hero{padding:46px 0 0;margin-bottom:26px}
+.hero::after{content:"";display:block;height:5px;border-radius:5px;background:var(--spectrum-h);margin-top:24px;
+  box-shadow:0 4px 18px rgba(91,42,158,.18)}
+.brand{font-size:.76rem;letter-spacing:.22em;text-transform:uppercase;color:var(--muted);font-weight:700}
+.hero p{margin:0;color:var(--muted);max-width:640px}
+
+/* Cards */
+.panel,.intro{background:var(--card);border:1px solid var(--line);border-top:4px solid var(--tone,var(--line));
+  border-radius:16px;padding:22px 26px;margin:20px 0;
+  box-shadow:0 1px 2px rgba(30,27,46,.04),0 10px 28px rgba(30,27,46,.06)}
+.intro{background:linear-gradient(135deg,#fff 0%,#f2edfb 100%);border-top-color:var(--violet)}
+.intro p{margin:.35em 0}
+.tone-red{--tone:var(--red)} .tone-orange{--tone:var(--orange)} .tone-yellow{--tone:var(--yellow)}
+.tone-green{--tone:var(--green)} .tone-blue{--tone:var(--blue)} .tone-indigo{--tone:var(--indigo)}
+.tone-violet{--tone:var(--violet)}
+.step{display:inline-grid;place-items:center;width:34px;height:34px;border-radius:50%;flex:none;
+  background:var(--tone,var(--violet));color:#fff;font:700 .95rem system-ui,sans-serif;
+  box-shadow:0 3px 10px rgba(0,0,0,.15)}
+.tone-yellow .step{color:#3b3100}
+
+/* Forms */
+.field{margin:16px 0}
+label{display:block;font-weight:600;margin-bottom:6px}
+input,select,textarea{width:100%;padding:11px 13px;font:inherit;color:var(--ink);background:#fcfbfe;
+  border:1px solid #cfc9dd;border-radius:10px;transition:border-color .15s,box-shadow .15s,background .15s}
+input:hover,select:hover,textarea:hover{border-color:#a9a1c0}
+input:focus,select:focus,textarea:focus{outline:none;background:#fff;border-color:var(--tone,var(--violet));
+  box-shadow:0 0 0 4px rgba(91,42,158,.14)}
+textarea{min-height:110px;resize:vertical}
+.grid-2{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:0 20px}
+.example{color:var(--muted);font-size:.86em;margin-top:6px}
+.other-field{margin:10px 0 0}
+.other-field[hidden]{display:none}
+.area-desc{margin:4px 0 0;padding:12px 16px;border-radius:10px;background:#f7fbf9;border-left:4px solid var(--tone)}
+.chips{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+.chip{display:inline-block;padding:3px 12px;border-radius:999px;font-size:.85em;font-weight:600;
+  background:#fff;border:1px solid var(--line);color:var(--muted)}
+.question{padding:16px 18px;margin:14px 0;border:1px solid var(--line);border-radius:12px;background:#fcfbfe}
+.question label{display:flex;gap:12px;align-items:flex-start;font-weight:600}
+.qnum{display:inline-grid;place-items:center;flex:none;width:26px;height:26px;border-radius:8px;
+  background:var(--tone,var(--violet));color:#fff;font-size:.82em;margin-top:1px}
+.question p{white-space:pre-wrap;margin:6px 0 8px 38px}
+.question small{margin-left:38px}
+
+/* Buttons */
+button,.button{display:inline-flex;align-items:center;gap:8px;padding:12px 24px;margin:10px 10px 10px 0;
+  font:600 1rem system-ui,sans-serif;color:#fff;text-decoration:none;cursor:pointer;border:0;border-radius:999px;
+  background:linear-gradient(135deg,var(--green) 0%,var(--blue) 55%,var(--indigo) 100%);
+  box-shadow:0 6px 18px rgba(35,64,184,.25);transition:transform .15s,box-shadow .15s,filter .15s}
+button:hover,.button:hover{transform:translateY(-1px);box-shadow:0 10px 24px rgba(35,64,184,.32);filter:saturate(1.1)}
+button:focus-visible,.button:focus-visible{outline:3px solid var(--violet);outline-offset:3px}
+.button.secondary{background:#fff;color:var(--ink);border:1px solid #cfc9dd;box-shadow:none}
+.button.secondary:hover{border-color:var(--violet);box-shadow:0 6px 16px rgba(30,27,46,.08)}
+.actions{margin-top:26px}
+
+small,.muted{color:var(--muted)}
+.evidence{padding-left:0;list-style:none;margin:0}
+.evidence li{position:relative;padding:10px 14px 10px 36px;margin-bottom:8px;border-radius:10px;background:#f8f6fc}
+.evidence li::before{content:"";position:absolute;left:14px;top:18px;width:9px;height:9px;border-radius:50%;
+  background:var(--tone,var(--violet))}
+.panel ul{padding-left:20px} .panel li{margin-bottom:8px}
+
+/* Profile summary */
+.profile{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;margin:0}
+.profile div{padding:10px 14px;border-radius:10px;background:#f8f6fc}
+.profile dt{font-size:.78em;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);font-weight:700}
+.profile dd{margin:2px 0 0;font-weight:600}
+
+/* Metrics */
+.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px}
+.metric{padding:10px 14px;border-radius:10px;background:#f8f6fc;border:0}
+.metric strong{display:block;font-size:.78em;text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}
+
+/* Prompt selection */
+.prompt-options{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px;margin-top:10px}
+.prompt-option{position:relative;display:block;border:1.5px solid var(--line);border-radius:12px;padding:16px;
+  cursor:pointer;background:#fff;font-weight:600;transition:border-color .15s,box-shadow .15s}
+.prompt-option:hover,.prompt-option:focus-within{border-color:var(--blue);box-shadow:0 6px 18px rgba(61,127,220,.14)}
+.prompt-option:has(input:checked){border-color:var(--indigo);background:linear-gradient(135deg,#fff,#f1f3fd)}
+.prompt-option input{width:auto;margin-right:8px;accent-color:var(--indigo)}
+.prompt-option .prompt-description{display:block;font-weight:normal;color:var(--muted);margin:8px 0 0 24px}
+.prompt-tooltip{display:none;position:absolute;z-index:20;top:100%;left:0;width:min(680px,85vw);max-height:340px;
+  overflow:auto;white-space:normal;background:#fff;border:1px solid var(--line);border-radius:12px;
+  box-shadow:0 14px 40px rgba(30,27,46,.18);padding:16px;margin-top:6px;color:var(--ink);font-weight:normal}
+.prompt-option:hover .prompt-tooltip,.prompt-option:focus-within .prompt-tooltip{display:block}
+.model-options{grid-template-columns:repeat(auto-fit,minmax(250px,1fr))}
+.badges{display:flex;flex-wrap:wrap;gap:6px;margin:12px 0 0 24px}
+.badge{display:inline-block;padding:2px 10px;border-radius:999px;font-size:.76em;font-weight:600;
+  background:#f1eff7;color:var(--muted);border:1px solid var(--line)}
+.badge.provider{background:#eef2fd;color:var(--indigo);border-color:#d6defa;margin-left:4px;vertical-align:1px}
+.prompt-tooltip pre{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.45 ui-monospace,Menlo,monospace;margin:8px 0 0}
+
+/* Result: level summary */
+.level-hero{display:flex;gap:26px;align-items:center;flex-wrap:wrap;padding:26px 28px;margin:20px 0;border-radius:20px;
+  color:#fff;background:linear-gradient(135deg,var(--band) 0%,color-mix(in srgb,var(--band) 70%,#1e1b2e) 100%);
+  box-shadow:0 14px 36px color-mix(in srgb,var(--band) 35%,transparent)}
+.level-hero.light{color:#2b2400}
+.level-num{font:700 clamp(3rem,9vw,4.6rem)/1 Georgia,serif;min-width:150px;text-align:center;
+  padding:18px 10px;border-radius:16px;background:rgba(255,255,255,.16);border:1px solid rgba(255,255,255,.3)}
+.level-num small{display:block;font:600 .7rem system-ui,sans-serif;letter-spacing:.18em;text-transform:uppercase;
+  color:inherit;opacity:.85;margin-top:8px}
+.level-body{flex:1;min-width:240px}
+.level-body .brand{color:inherit;opacity:.8}
+.level-body h2{color:inherit;font-size:1.9rem;margin:4px 0 6px}
+.level-body p{margin:4px 0}
+.meter{height:9px;border-radius:9px;background:rgba(255,255,255,.28);overflow:hidden;margin:12px 0 4px;max-width:360px}
+.meter span{display:block;height:100%;border-radius:9px;background:#fff}
+
+/* Result: map of consciousness */
+.map{display:flex;flex-direction:column;gap:3px;margin-top:6px}
+.map-row{display:grid;grid-template-columns:1.4fr .8fr 1.2fr;gap:10px;align-items:center;padding:7px 16px;
+  border-radius:8px;color:#fff;background:var(--band);font-size:.93em;opacity:.55;transition:opacity .2s}
+.map-row.light{color:#3b3100}
+.map-row span:nth-child(2){text-align:center;font-variant-numeric:tabular-nums;font-weight:700}
+.map-row span:last-child{text-align:right}
+.map-row.current{opacity:1;padding:13px 16px;font-size:1.02em;font-weight:700;transform:scale(1.02);
+  box-shadow:0 0 0 3px #fff,0 0 0 5px var(--band),0 10px 26px rgba(0,0,0,.18);margin:6px 0}
+.map-row.current span:first-child::before{content:"\\25B6\\00A0 "}
+.map:hover .map-row{opacity:.85}
+.map-divider{position:relative;margin:7px 0;border-top:2px dashed var(--ink);height:0}
+.map-divider span{position:absolute;right:0;top:-12px;background:var(--card);padding:0 8px;font-size:.72em;
+  font-weight:700;letter-spacing:.14em;text-transform:uppercase;color:var(--muted)}
+.map-legend{display:flex;justify-content:space-between;font-size:.8em;color:var(--muted);margin:8px 2px 0}
+
+/* Feedback on the result */
+.fit-question{border:0;padding:0;margin:18px 0}
+.fit-question legend{font-weight:600;margin-bottom:10px;padding:0}
+.choice-row{display:flex;flex-wrap:wrap;gap:8px}
+.choice{position:relative;margin:0;font-weight:600}
+.choice input{position:absolute;opacity:0;width:1px;height:1px}
+.choice span{display:inline-block;padding:8px 18px;border-radius:999px;border:1.5px solid #cfc9dd;background:#fff;
+  cursor:pointer;transition:all .15s;font-size:.95em}
+.choice:hover span{border-color:var(--violet)}
+.choice input:focus-visible + span{outline:3px solid var(--violet);outline-offset:2px}
+.choice input[value="yes"]:checked + span{background:var(--green);border-color:var(--green);color:#fff}
+.choice input[value="partly"]:checked + span{background:var(--yellow);border-color:var(--yellow);color:#3b3100}
+.choice input[value="no"]:checked + span{background:var(--orange);border-color:var(--orange);color:#fff}
+.refine-box{margin-top:18px;padding:16px 18px;border-radius:12px;background:#f8f6fc;border-left:4px solid var(--violet)}
+.refine-box[hidden]{display:none}
+.compare{display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin-bottom:10px}
+.compare-item{flex:1;min-width:180px;padding:14px 18px;border-radius:14px;background:var(--band);color:#fff}
+.compare-item.light{color:#3b3100}
+.compare-item small{display:block;color:inherit;opacity:.85;font-size:.75em;letter-spacing:.12em;text-transform:uppercase;font-weight:700}
+.compare-item strong{font:600 1.3rem Georgia,serif}
+.compare-arrow{font-size:1.6rem;color:var(--muted)}
+
+/* Map: potentials and the way up */
+.map-tag{font-style:normal;font-size:.72em;font-weight:700;letter-spacing:.08em;text-transform:uppercase;
+  margin-left:10px;padding:2px 8px;border-radius:999px;background:rgba(255,255,255,.25);vertical-align:1px}
+.map-row.potential{opacity:1;font-weight:700;outline:2px dashed var(--ink);outline-offset:2px;margin:3px 0;
+  animation:pulse 2.6s ease-in-out infinite}
+.map-row.on-path{opacity:.8;box-shadow:inset 6px 0 0 rgba(255,255,255,.55)}
+@keyframes pulse{0%,100%{box-shadow:0 0 0 0 color-mix(in srgb,var(--band) 0%,transparent)}
+  50%{box-shadow:0 0 0 6px color-mix(in srgb,var(--band) 25%,transparent)}}
+@media (prefers-reduced-motion:reduce){.map-row.potential{animation:none}}
+
+/* Growth potentials */
+.growth-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:16px}
+.growth-card{border:1px solid var(--line);border-radius:14px;padding:16px 18px;
+  background:linear-gradient(180deg,color-mix(in srgb,var(--to) 9%,#fff),#fff 60%)}
+.growth-head{display:flex;align-items:center;gap:10px;margin-bottom:12px}
+.growth-chip{padding:6px 12px;border-radius:999px;font-weight:700;font-size:.9em;color:#fff;white-space:nowrap}
+.growth-chip.light{color:#3b3100}
+.growth-chip.from{background:var(--from)} .growth-chip.to{background:var(--to)}
+.growth-arrow{flex:1;height:4px;min-width:30px;border-radius:4px;position:relative;
+  background:linear-gradient(90deg,var(--from),var(--to))}
+.growth-arrow::after{content:"";position:absolute;right:-2px;top:-5px;border:7px solid transparent;
+  border-left:10px solid var(--to);border-right:0}
+.seed{font-size:.93em;margin:0 0 12px;padding:8px 12px;border-radius:8px;background:#f8f6fc}
+/* Staircase: each step a little higher and closer to the target color */
+.stairs{list-style:none;padding:0;margin:0;display:flex;flex-direction:column-reverse;gap:6px}
+.stairs li{display:flex;gap:10px;align-items:flex-start;margin-left:calc(var(--i) * 22px);padding:9px 12px;
+  border-radius:10px;font-size:.92em;border-left:5px solid color-mix(in srgb,var(--to) var(--mix),var(--from));
+  background:color-mix(in srgb,color-mix(in srgb,var(--to) var(--mix),var(--from)) 10%,#fff);margin-bottom:0}
+.stair-num{flex:none;display:inline-grid;place-items:center;width:22px;height:22px;border-radius:50%;
+  font-size:.8em;font-weight:700;color:#fff;background:color-mix(in srgb,var(--to) var(--mix),var(--from))}
+
+/* Recommendations as a path */
+.rec-path{list-style:none;margin:8px 0 0;padding:0 0 0 6px;position:relative}
+.rec-path::before{content:"";position:absolute;left:21px;top:16px;bottom:16px;width:4px;border-radius:4px;
+  background:linear-gradient(180deg,var(--from),var(--to))}
+.rec-path li{position:relative;display:flex;gap:16px;align-items:flex-start;margin:0 0 14px}
+.path-node{position:relative;z-index:1;flex:none;display:inline-grid;place-items:center;width:34px;height:34px;
+  border-radius:50%;background:#fff;border:3px solid var(--to);font-weight:700;color:var(--ink);
+  box-shadow:0 3px 10px rgba(30,27,46,.12)}
+.rec-path li:first-child .path-node{border-color:var(--from)}
+.path-card{flex:1;padding:10px 14px;border-radius:12px;background:#f8f6fc;border:1px solid var(--line)}
+.path-card p{margin:0 0 6px}
+.path-card strong{color:var(--ink);font-weight:700;background:linear-gradient(transparent 62%,color-mix(in srgb,var(--to) 22%,transparent) 62%)}
+.path-card .badge{margin:0}
+.rec-path:has(> li:only-child)::before{display:none}
+
+/* Optional addition (Q9) with topic suggestions */
+.extra-question{border:1.5px dashed color-mix(in srgb,var(--violet) 45%,#fff);background:#fbf9fe}
+.extra-question .qnum{background:var(--violet)}
+.optional{font-style:normal;font-weight:600;font-size:.75em;color:var(--muted);margin-left:6px;
+  text-transform:uppercase;letter-spacing:.08em}
+.topic-suggest{margin:4px 0 10px 38px}
+.topic-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.button.small{padding:6px 14px;font-size:.85em;margin:0}
+.button.small:disabled{opacity:.55;cursor:wait;transform:none}
+.topic-chips{min-height:8px}
+.topic-chip{margin:0;padding:6px 14px;border-radius:999px;font:600 .88em system-ui,sans-serif;color:var(--indigo);
+  background:#fff;border:1.5px solid #d6defa;box-shadow:none;cursor:pointer}
+.topic-chip:hover{transform:none;border-color:var(--indigo);background:#f1f3fd;box-shadow:none;filter:none}
+.topic-chip.used{color:var(--green);border-color:color-mix(in srgb,var(--green) 40%,#fff);background:#f2faf5}
+.chip-skeleton{display:inline-block;width:120px;height:30px;border-radius:999px;
+  background:linear-gradient(90deg,#eeeaf5,#f8f6fc,#eeeaf5);background-size:200% 100%;animation:shimmer 1.2s infinite}
+@keyframes shimmer{to{background-position:-200% 0}}
+
+@media (max-width:600px){
+  .wrap{padding:0 16px 56px}
+  .panel,.intro{padding:18px}
+  .map-row{grid-template-columns:1.2fr .6fr;font-size:.88em}
+  .map-row span:last-child{display:none}
+  .question p,.question small,.topic-suggest{margin-left:0}
+}
+"""
+
+
+def hero(title, subtitle=""):
+    subtitle_html = f"<p>{escape_html(subtitle)}</p>" if subtitle else ""
+    return f"""<header class="hero">
+<div class="brand">Letting Go AI · Map of Consciousness</div>
+<h1>{escape_html(title)}</h1>
+{subtitle_html}
+</header>"""
+
+
+def map_index(level, state=None):
+    """Return the index of the matching map row (by numeric level, else by name)."""
+    try:
+        value = float(level)
+        for index, row in enumerate(CONSCIOUSNESS_MAP):
+            if value >= row[0]:
+                return index
+        return len(CONSCIOUSNESS_MAP) - 1
+    except (TypeError, ValueError):
+        pass
+    for candidate in (level, state):
+        name = str(candidate or "").strip().lower()
+        for index, row in enumerate(CONSCIOUSNESS_MAP):
+            if row[1].lower() == name:
+                return index
+    return None
+
+
+def render_consciousness_map(current_index, potential_indices=()):
+    """
+    The 17 levels of the map. The current level is highlighted, growth
+    potentials are marked, and the rows on the way up form a dotted path.
+    """
+    potential_indices = set(i for i in potential_indices if i is not None)
+    top = min(potential_indices) if potential_indices else None
+    rows = []
+    for index, (threshold, name, scale, emotion, band) in enumerate(CONSCIOUSNESS_MAP):
+        if threshold == 175:
+            rows.append('<div class="map-divider" aria-hidden="true"><span>200 · Power ↑ / Force ↓</span></div>')
+        classes = ["map-row"]
+        if band == "yellow":
+            classes.append("light")
+        label = ""
+        if index == current_index:
+            classes.append("current")
+            label = '<em class="map-tag">You are here</em>'
+        elif index in potential_indices:
+            classes.append("potential")
+            label = '<em class="map-tag">↑ Potential</em>'
+        elif top is not None and current_index is not None and top < index < current_index:
+            classes.append("on-path")
+        current_attr = ' aria-current="true"' if index == current_index else ""
+        rows.append(
+            f'<div class="{" ".join(classes)}" style="--band:{BAND_COLORS[band]}"{current_attr}>'
+            f"<span>{escape_html(name)}{label}</span><span>{escape_html(scale)}</span>"
+            f"<span>{escape_html(emotion)}</span></div>"
+        )
+    return f"""<div class="map">{"".join(rows)}</div>
+<div class="map-legend"><span>Level</span><span>Scale</span><span>Emotion</span></div>"""
+
+
+def band_for_state(state):
+    """Map color band for a state name (e.g. 'Fear' → orange)."""
+    index = map_index(CONSCIOUSNESS_LEVEL_BY_NAME.get(state), state)
+    return CONSCIOUSNESS_MAP[index][4] if index is not None else "violet"
+
+
+def render_growth_panel(state, potentials):
+    """Current state → potentials, each with a staircase of small steps."""
+    if not potentials:
+        return ""
+    from_band = band_for_state(state)
+    from_color = BAND_COLORS[from_band]
+    cards = []
+    for potential in potentials:
+        target = potential.get("state", "")
+        to_band = band_for_state(target)
+        to_color = BAND_COLORS[to_band]
+        steps = potential.get("steps") or []
+        level = CONSCIOUSNESS_LEVEL_BY_NAME.get(target, potential.get("consciousness_level", ""))
+        if steps:
+            total = len(steps)
+            stairs = "".join(
+                f'<li style="--i:{i};--mix:{round((i + 1) / (total + 1) * 100)}%">'
+                f'<span class="stair-num">{i + 1}</span><span>{escape_html(step)}</span></li>'
+                for i, step in enumerate(steps)
+            )
+            stairs_html = f'<ol class="stairs">{stairs}</ol>'
+        else:
+            stairs_html = '<p class="muted">The next level on the scale. Run the assessment again or add a refinement to get concrete steps.</p>'
+        evidence = potential.get("evidence", "")
+        evidence_html = f'<p class="seed"><strong>Seed in your answers:</strong> {escape_html(evidence)}</p>' if evidence else ""
+        light = " light" if to_band == "yellow" else ""
+        cards.append(f"""<article class="growth-card" style="--from:{from_color};--to:{to_color}">
+<header class="growth-head">
+<span class="growth-chip from{' light' if from_band == 'yellow' else ''}">{escape_html(state)} · {escape_html(CONSCIOUSNESS_LEVEL_BY_NAME.get(state, ''))}</span>
+<span class="growth-arrow" aria-hidden="true"></span>
+<span class="growth-chip to{light}">{escape_html(target)} · {escape_html(level)}</span>
+</header>
+{evidence_html}
+{stairs_html}
+</article>""")
+    return f"""<div class="panel tone-{band_for_state(potentials[-1].get('state', ''))}"><h2>Your growth potentials</h2>
+<p class="muted">Levels above your current state for which your answers already show a seed. They are possibilities, not targets you have to reach.</p>
+<div class="growth-grid">{"".join(cards)}</div>
+</div>"""
+
+
+import re as _re
+
+# Words that start a time/condition clause ("After the step, …"): the action follows it.
+_LEADING_CONDITIONS = (
+    "after", "before", "when", "whenever", "if", "once", "while", "during", "as soon as",
+    "each time", "every time", "next time", "in", "at", "for",
+)
+_CLAUSE_SPLIT = _re.compile(r"(\s+[—–-]\s+|[,;:.!?](?:\s+|$))")
+
+
+def emphasize_action(text):
+    """
+    Return HTML in which the key action step of a recommendation is bold.
+    1. If the text already marks steps with **…** (e.g. from the RAG prompt), use those.
+    2. Otherwise bold the main imperative clause: the first clause, or the clause
+       after a leading condition such as "After the step, …".
+    """
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    if "**" in raw:
+        parts = raw.split("**")
+        return "".join(
+            f"<strong>{escape_html(part)}</strong>" if i % 2 else escape_html(part)
+            for i, part in enumerate(parts)
+        )
+
+    pieces = _CLAUSE_SPLIT.split(raw)  # [clause, sep, clause, sep, ...]
+    clauses = pieces[0::2]
+    target = 0
+    first = clauses[0].strip().lower()
+    if len(clauses) > 1 and any(first == w or first.startswith(w + " ") for w in _LEADING_CONDITIONS):
+        target = 1
+    clause = clauses[target]
+    if not clause.strip():
+        return escape_html(raw)
+
+    # Very long clauses: bold only the first eight words.
+    words = clause.split(" ")
+    if len(clause) > 100 and len(words) > 8:
+        bold, rest = " ".join(words[:8]), " " + " ".join(words[8:])
+    else:
+        bold, rest = clause, ""
+
+    html_parts = []
+    for i, piece in enumerate(pieces):
+        if i == target * 2:
+            html_parts.append(f"<strong>{escape_html(bold)}</strong>{escape_html(rest)}")
+        else:
+            html_parts.append(escape_html(piece))
+    return "".join(html_parts)
+
+
+def render_recommendation_path(items, from_color, to_color):
+    """Recommendations as numbered stepping stones on a path in the map colors."""
+    if not items:
+        return "<p>No recommendations were returned.</p>"
+    nodes = []
+    for i, (text, source_html) in enumerate(items):
+        nodes.append(
+            f'<li><span class="path-node">{i + 1}</span>'
+            f'<div class="path-card"><p>{text}</p>{source_html}</div></li>'
+        )
+    return f'<ol class="rec-path" style="--from:{from_color};--to:{to_color}">{"".join(nodes)}</ol>'
+
+
 def page(title, body):
     return HTMLResponse(f"""<!doctype html>
-<html lang="de">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{escape_html(title)}</title>
-<style>
-body {{font-family:Arial,sans-serif;max-width:900px;margin:32px auto;padding:0 18px;line-height:1.55;color:#222}}
-h1,h2 {{line-height:1.25}} .intro,.panel {{padding:18px;border:1px solid #ddd;border-radius:10px;margin:18px 0}}
-.field {{margin:18px 0}} label {{display:block;font-weight:600;margin-bottom:6px}}
-input,select,textarea {{box-sizing:border-box;width:100%;padding:10px;font:inherit;border:1px solid #aaa;border-radius:5px}}
-textarea {{min-height:105px;resize:vertical}} .example {{color:#555;font-size:.93em;margin-top:5px}}
-button,.button {{display:inline-block;padding:11px 18px;font:inherit;border:0;border-radius:5px;background:#222;color:white;text-decoration:none;cursor:pointer;margin:8px 8px 8px 0}}
-button:focus,input:focus,select:focus,textarea:focus {{outline:2px solid #555;outline-offset:2px}}
-small,.muted {{color:#555}} .evidence li {{margin-bottom:8px}} .metric {{padding:8px 0;border-bottom:1px solid #eee}}
-.prompt-options {{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px;margin-top:10px}}
-.prompt-option {{position:relative;display:block;border:1px solid #bbb;border-radius:8px;padding:14px;cursor:pointer;background:#fff}}
-.prompt-option:hover,.prompt-option:focus-within {{border-color:#222;background:#fafafa}}
-.prompt-option input {{width:auto;margin-right:8px}}
-.prompt-option .prompt-description {{display:block;font-weight:normal;color:#555;margin:8px 0 0 24px}}
-.prompt-tooltip {{display:none;position:absolute;z-index:20;top:100%;left:0;width:min(680px,85vw);max-height:340px;overflow:auto;white-space:normal;background:#fff;border:1px solid #777;border-radius:8px;box-shadow:0 5px 18px #0002;padding:14px;margin-top:6px;color:#222}}
-.prompt-option:hover .prompt-tooltip,.prompt-option:focus-within .prompt-tooltip {{display:block}}
-.prompt-tooltip pre {{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.45 monospace;margin:8px 0 0}}
-</style>
-</head><body>{body}</body></html>""")
+<style>{PAGE_CSS}</style>
+</head><body><main class="wrap">{body}</main></body></html>""")
+
+
+FIT_CHOICES = [("yes", "Fits"), ("partly", "Partly"), ("no", "Does not fit")]
+FIT_LABELS = dict(FIT_CHOICES)
+
+
+def previous_assessment_payload(assessment):
+    """The parts of the first assessment that the refinement round needs."""
+    return {
+        "primary_emotional_state": assessment.get("primary_emotional_state"),
+        "secondary_emotional_states": assessment.get("secondary_emotional_states", []),
+        "consciousness_level": assessment.get("consciousness_level"),
+        "confidence": assessment.get("confidence"),
+        "main_evidence": assessment.get("main_evidence", []),
+        "explanation": assessment.get("explanation", ""),
+        "growth_potentials": assessment.get("growth_potentials", []),
+    }
+
+
+def render_fit_question(name, question_html):
+    choices = "".join(
+        f'<label class="choice"><input type="radio" name="{name}" value="{value}" required>'
+        f"<span>{escape_html(label)}</span></label>"
+        for value, label in FIT_CHOICES
+    )
+    return f"""<fieldset class="fit-question">
+<legend>{question_html}</legend>
+<div class="choice-row">{choices}</div>
+</fieldset>"""
+
+
+def render_feedback_form(conversation_id, assessment, model, prompt_version):
+    state = assessment["primary_emotional_state"]
+    secondary = assessment.get("secondary_emotional_states") or []
+    secondary_html = (
+        ("the secondary state <strong>" if len(secondary) == 1 else "the secondary states <strong>")
+        + escape_html(", ".join(secondary)) + "</strong>"
+        if secondary
+        else "that <strong>no secondary states</strong> were named"
+    )
+    state_options = '<option value="">Not sure / keep it open</option>' + "".join(
+        f'<option value="{escape_html(s)}">{escape_html(s)} ({level})</option>'
+        for s, level in ((s, CONSCIOUSNESS_LEVEL_BY_NAME.get(s, "")) for s in EMOTIONAL_STATES)
+        if s != state
+    )
+    model_label = OPENAI_MODELS.get(model, model)
+    if refine_assessment is None:
+        return (
+            '<div class="panel tone-violet"><h2>Does this result match your experience?</h2>'
+            '<p class="muted">The refinement round needs the updated ai_assessment.py.</p></div>'
+        )
+    return f"""<form class="panel tone-violet feedback" id="feedback" action="/api/anamnesis/refine" method="post">
+<h2><span class="step">?</span>Does this result match your experience?</h2>
+<p class="muted">A few short questions. If something does not fit, you can add what is missing.
+Your feedback is then assessed together with your eight answers by the same model
+(<strong>{escape_html(model_label)}</strong>) for a final result.</p>
+<input type="hidden" name="conversation_id" value="{conversation_id}">
+<input type="hidden" name="model" value="{escape_html(model)}">
+<input type="hidden" name="prompt_version" value="{escape_html(prompt_version)}">
+<input type="hidden" name="previous_assessment" value="{escape_html(json.dumps(previous_assessment_payload(assessment), ensure_ascii=False))}">
+{render_fit_question("fit_primary", f"1. Does <strong>{escape_html(state)}</strong> describe how you currently feel in this life area?")}
+{render_fit_question("fit_secondary", f"2. Does it fit that the assessment names {secondary_html}?")}
+{render_fit_question("fit_explanation", "3. Do you recognise yourself in the explanation and the evidence?")}
+<div class="refine-box" id="refine_box" hidden>
+<div class="field"><label for="suggested_state">Which state feels closer to you? (optional)</label>
+<select id="suggested_state" name="suggested_state">{state_options}</select></div>
+<div class="field"><label for="refinement_text">What is missing or different? Describe it in your own words.</label>
+<textarea id="refinement_text" name="refinement_text" maxlength="2000"
+placeholder="e.g. The fear is there, but more and more I am actually taking steps despite it — last week I applied for two positions."></textarea>
+<div class="example">This text is added to your anamnesis as an additional answer for the final assessment.</div></div>
+</div>
+<button type="submit" id="feedback_submit">Confirm result ✓</button>
+</form>
+<script>
+(function () {{
+  const form = document.getElementById("feedback");
+  const box = document.getElementById("refine_box");
+  const text = document.getElementById("refinement_text");
+  const button = document.getElementById("feedback_submit");
+  function update() {{
+    const values = ["fit_primary", "fit_secondary", "fit_explanation"].map((name) => {{
+      const checked = form.querySelector(`input[name="${{name}}"]:checked`);
+      return checked ? checked.value : null;
+    }});
+    const needsRefinement = values.some((v) => v === "partly" || v === "no");
+    box.hidden = !needsRefinement;
+    text.required = needsRefinement;
+    button.textContent = needsRefinement ? "Refine assessment →" : "Confirm result ✓";
+  }}
+  form.addEventListener("change", update);
+  update();
+}})();
+</script>"""
+
+
+def render_comparison(previous, final, feedback):
+    feedback = feedback or {}
+    prev_state = previous.get("primary_emotional_state", "")
+    final_state = final.get("primary_emotional_state", "")
+
+    def chip(label, state):
+        index = map_index(CONSCIOUSNESS_LEVEL_BY_NAME.get(state), state)
+        band = CONSCIOUSNESS_MAP[index][4] if index is not None else "violet"
+        light = " light" if band == "yellow" else ""
+        return (
+            f'<div class="compare-item{light}" style="--band:{BAND_COLORS[band]}">'
+            f"<small>{escape_html(label)}</small><strong>{escape_html(state)} · "
+            f"{escape_html(CONSCIOUSNESS_LEVEL_BY_NAME.get(state, ''))}</strong></div>"
+        )
+
+    if feedback.get("confirmed"):
+        status = "You confirmed the first assessment."
+    elif prev_state == final_state:
+        status = "After your feedback, the model kept the primary state and refined the details."
+    else:
+        status = "After your feedback, the model changed the primary state."
+
+    rows = [
+        ("Primary state", FIT_LABELS.get(feedback.get("fit_primary"), "—")),
+        ("Secondary states", FIT_LABELS.get(feedback.get("fit_secondary"), "—")),
+        ("Explanation and evidence", FIT_LABELS.get(feedback.get("fit_explanation"), "—")),
+    ]
+    if feedback.get("suggested_state"):
+        rows.append(("State that feels closer", feedback["suggested_state"]))
+    rows_html = "".join(
+        f"<div><dt>{escape_html(label)}</dt><dd>{escape_html(value)}</dd></div>" for label, value in rows
+    )
+    text = (feedback.get("refinement_text") or "").strip()
+    text_html = (
+        f'<div class="question"><h3>Your refinement</h3><p style="margin-left:0">{escape_html(text)}</p></div>'
+        if text
+        else ""
+    )
+    return f"""<div class="panel tone-violet"><h2>From first to final assessment</h2>
+<div class="compare">{chip("First assessment", prev_state)}<span class="compare-arrow" aria-hidden="true">→</span>{chip("Final assessment", final_state)}</div>
+<p class="muted">{escape_html(status)}</p>
+<dl class="profile">{rows_html}</dl>
+{text_html}
+</div>"""
+
+
+def load_additional_notes(conversation_id):
+    """The optional Q9 text of an anamnesis, or '' if there is none."""
+    connection = get_connection()
+    try:
+        cursor = connection.cursor()
+        cursor.execute(
+            """SELECT content FROM messages
+               WHERE conversation_id = ? AND role = 'user' AND question_id = ?
+               LIMIT 1""",
+            (conversation_id, ADDITIONAL_QUESTION_ID),
+        )
+        row = cursor.fetchone()
+        return str(row[0]).strip() if row and row[0] else ""
+    except Exception:
+        return ""
+    finally:
+        connection.close()
+
+
+def load_anamnesis(conversation_id):
+    """Return (conversation_row, answers) or (None, error_page)."""
+    connection = get_connection()
+    try:
+        cursor = connection.cursor()
+        cursor.execute(
+            """SELECT c.id, c.user_id, la.name,
+                      u.age, u.gender, u.occupation, u.employment_status,
+                      u.education, u.relationship_status
+               FROM conversations c
+               JOIN users u ON u.id = c.user_id
+               JOIN life_areas la ON la.id = c.life_area_id
+               WHERE c.id = ?""",
+            (conversation_id,),
+        )
+        conversation = cursor.fetchone()
+        if not conversation:
+            return None, page("Not found", "<h1>This anamnesis could not be found.</h1>")
+        cursor.execute(
+            """SELECT question_id, content
+               FROM messages
+               WHERE conversation_id = ? AND role = 'user'
+                 AND question_id BETWEEN 1 AND 8
+               ORDER BY question_id""",
+            (conversation_id,),
+        )
+        rows = cursor.fetchall()
+    finally:
+        connection.close()
+    if len(rows) != 8 or [row[0] for row in rows] != list(range(1, 9)):
+        return None, page("Incomplete anamnesis", "<h1>Exactly eight answers are required for this assessment.</h1>")
+    return conversation, [row[1] for row in rows]
+
+
+def save_feedback(conversation_id, feedback):
+    """Store the feedback as a message. Optional: failures do not block the result."""
+    connection = get_connection()
+    try:
+        cursor = connection.cursor()
+        cursor.execute(
+            """INSERT INTO messages (conversation_id, question_id, role, content)
+               VALUES (?, NULL, 'feedback', ?)""",
+            (conversation_id, json.dumps(feedback, ensure_ascii=False)),
+        )
+        connection.commit()
+    except Exception:
+        pass
+    finally:
+        connection.close()
+
+
+ADDITIONAL_FIELD_HTML = """
+<div class="question extra-question" id="extra_topics">
+<label for="q9"><span class="qnum">+</span><span>Anything else about this life area that the questions did not cover? <em class="optional">optional</em></span></label>
+<div class="topic-suggest">
+<div class="topic-head"><span class="muted" id="topic_status">Topics will be suggested from your answers.</span>
+<button type="button" class="button secondary small" id="suggest_topics">↻ Suggest topics</button></div>
+<div class="chips topic-chips" id="topic_chips" aria-live="polite"></div>
+</div>
+<textarea id="q9" name="q9" maxlength="3000"
+placeholder="Click a suggested topic or write freely — about this life area only."></textarea>
+<div class="example">Your addition is included in the assessment as Q9.</div>
+</div>
+<script>
+(function () {
+  const box = document.getElementById("extra_topics");
+  const chips = document.getElementById("topic_chips");
+  const status = document.getElementById("topic_status");
+  const button = document.getElementById("suggest_topics");
+  const field = document.getElementById("q9");
+  const area = document.getElementById("life_area");
+  const notesByArea = {};
+  let currentArea = area.value;
+  let lastKey = null;
+  let loading = false;
+
+  function escapeText(text) {
+    const div = document.createElement("div");
+    div.textContent = text;
+    return div.innerHTML;
+  }
+
+  function collectAnswers() {
+    const answers = [];
+    for (let i = 1; i <= 8; i++) {
+      const el = document.getElementById("q" + i);
+      answers.push(el ? el.value.trim() : "");
+    }
+    return answers;
+  }
+
+  function addTopic(topic, chip) {
+    const line = topic.topic + ": " + topic.question + "\\n";
+    if (field.value && !field.value.endsWith("\\n")) field.value += "\\n";
+    field.value += line;
+    chip.classList.add("used");
+    field.focus();
+    field.setSelectionRange(field.value.length, field.value.length);
+  }
+
+  function render(topics) {
+    chips.innerHTML = topics.map((t, i) =>
+      `<button type="button" class="topic-chip" data-i="${i}" title="${escapeText(t.question)}">+ ${escapeText(t.topic)}</button>`
+    ).join("");
+    chips.querySelectorAll(".topic-chip").forEach((chip) => {
+      chip.addEventListener("click", () => addTopic(topics[Number(chip.dataset.i)], chip));
+    });
+  }
+
+  async function load(force) {
+    const answers = collectAnswers();
+    if (answers.some((a) => !a)) {
+      status.textContent = "Answer all eight questions to get topic suggestions.";
+      chips.innerHTML = "";
+      return;
+    }
+    const key = area.value + "|" + answers.join("|");
+    if (loading || (!force && key === lastKey)) return;
+    loading = true;
+    lastKey = key;
+    button.disabled = true;
+    status.textContent = "Looking for topics in your answers…";
+    chips.innerHTML = '<span class="chip-skeleton"></span>'.repeat(4);
+    try {
+      const data = new FormData();
+      data.append("life_area", area.value);
+      data.append("answers", JSON.stringify(answers));
+      const response = await fetch("/api/anamnesis/suggest-topics", { method: "POST", body: data });
+      if (!response.ok) throw new Error("HTTP " + response.status);
+      const result = await response.json();
+      render(result.topics || []);
+      status.textContent = result.source === "ai"
+        ? "Suggested from your answers. Click a topic to add it, then write in your own words."
+        : "General topics of this life area (AI suggestions unavailable). Click a topic to add it.";
+    } catch (error) {
+      chips.innerHTML = "";
+      status.textContent = "Suggestions are unavailable right now. You can still write freely.";
+      lastKey = null;
+    } finally {
+      loading = false;
+      button.disabled = false;
+    }
+  }
+
+  button.addEventListener("click", () => load(true));
+  field.addEventListener("focus", () => load(false));
+  if ("IntersectionObserver" in window) {
+    new IntersectionObserver((entries) => {
+      if (entries.some((e) => e.isIntersecting)) load(false);
+    }, { threshold: 0.4 }).observe(box);
+  }
+  // Each life area keeps its own addition, so topics never mix between areas.
+  area.addEventListener("change", () => {
+    notesByArea[currentArea] = field.value;
+    currentArea = area.value;
+    field.value = notesByArea[currentArea] || "";
+    chips.innerHTML = "";
+    status.textContent = "Topics will be suggested from your answers.";
+    lastKey = null;
+  });
+})();
+</script>
+"""
+
+
+def fallback_topics(key, answers):
+    """Without AI: the life area's keywords, those not yet mentioned first."""
+    text = " ".join(answers).lower()
+    keywords = LIFE_AREAS[key]["keywords"]
+    ordered = sorted(keywords, key=lambda kw: kw.lower() in text)
+    return [
+        {"topic": kw, "question": f"What else about {kw.lower()} matters to you in this area right now?"}
+        for kw in ordered
+    ]
+
+
+def render_result(
+    conversation_id,
+    area_name,
+    answers,
+    assessment,
+    model,
+    prompt_version,
+    stage="initial",
+    previous=None,
+    feedback=None,
+):
+    """
+    Render an assessment page.
+    stage="initial": first result with the feedback questions.
+    stage="final": result after refinement (or confirmation) with a comparison.
+    """
+    state = assessment["primary_emotional_state"]
+    secondary = assessment["secondary_emotional_states"]
+    level = assessment["consciousness_level"]
+    confidence = assessment["confidence"]
+    metrics = assessment.get("metrics", {})
+    evidence_html = "".join(
+        f"<li>{escape_html(item)}</li>" for item in assessment["main_evidence"]
+    ) or "<li>No specific evidence was returned.</li>"
+
+    # Try RAG first. Keep the existing static recommendations as a fallback.
+    rag_sources = []
+    rag_metrics = {}
+    rag_error = None
+    try:
+        rag_result = build_recommendations_with_rag(
+            assessment=assessment, answers=answers, life_area=area_name, model=model
+        )
+        recommendations = rag_result.get("recommendations", [])
+        rag_sources = rag_result.get("rag_sources", [])
+        rag_metrics = rag_result.get("rag_metrics", {})
+    except Exception as exc:
+        recommendations = []
+        rag_error = str(exc)
+
+    if not recommendations:
+        try:
+            recommendations = get_recommendations(state)
+        except Exception:
+            recommendations = []
+
+    # Recommendations as (text_html, source_html) pairs for the graphic path.
+    rec_items = []
+    if isinstance(recommendations, dict):
+        rec_items = [(emphasize_action(item), "") for item in recommendations.values()]
+    elif isinstance(recommendations, (list, tuple)):
+        for item in recommendations:
+            if isinstance(item, dict):
+                source_ids = item.get("source_ids", [])
+                source_text = escape_html(", ".join(source_ids)) if source_ids else "not specified"
+                rec_items.append((
+                    emphasize_action(item.get("text", "")),
+                    f'<span class="badge">Knowledge source IDs: {source_text}</span>',
+                ))
+            else:
+                rec_items.append((emphasize_action(item), ""))
+    elif recommendations:
+        rec_items = [(emphasize_action(recommendations), "")]
+
+    # Growth potentials from the assessment (may be missing in older results).
+    potentials = [p for p in assessment.get("growth_potentials", []) if isinstance(p, dict)]
+    potential_indices = [
+        map_index(CONSCIOUSNESS_LEVEL_BY_NAME.get(p.get("state")), p.get("state")) for p in potentials
+    ]
+    path_from = BAND_COLORS[band_for_state(state)]
+    path_to = BAND_COLORS[band_for_state(potentials[-1]["state"])] if potentials else path_from
+    recommendations_html = render_recommendation_path(rec_items, path_from, path_to)
+    growth_html = render_growth_panel(state, potentials)
+
+    rag_sources_html = "".join(
+        f"<li>{escape_html(item.get('title', item.get('id', 'Unknown source')))} "
+        f"(similarity: {float(item.get('similarity', 0)):.3f}; ID: {escape_html(item.get('id', ''))})</li>"
+        for item in rag_sources
+    ) or "<li>No knowledge chunks retrieved.</li>"
+    rag_status = (
+        "<p class='muted'>RAG retrieval and grounded recommendation generation completed.</p>"
+        if rag_sources and not rag_error
+        else f"<p class='muted'>RAG unavailable; fallback recommendations may be shown. {escape_html(rag_error or '')}</p>"
+    )
+    rag_panel = f"""
+<div class="panel tone-indigo"><h2>RAG retrieval and sources</h2>
+{rag_status}
+<p><strong>Retrieved knowledge chunks:</strong> {rag_metrics.get('rag_context_chunks', len(rag_sources))}</p>
+<p><strong>Recommendation generation latency:</strong> {rag_metrics.get('rag_generation_latency_ms', 0)} ms</p>
+<ul>{rag_sources_html}</ul>
+</div>
+"""
+
+    def money(value):
+        if value is None:
+            return "Not available"
+        return f"${value:.8f} USD"
+
+    secondary_text = ", ".join(secondary) if secondary else "None specified"
+
+    # Position on the map: decides the color of the summary card and the highlighted row.
+    current_index = map_index(level, state)
+    current_band = CONSCIOUSNESS_MAP[current_index][4] if current_index is not None else "violet"
+    band_color = BAND_COLORS[current_band]
+    light_class = " light" if current_band == "yellow" else ""
+    tone_class = f"tone-{current_band}"
+    try:
+        confidence_pct = max(0.0, min(1.0, float(confidence))) * 100
+    except (TypeError, ValueError):
+        confidence_pct = 0.0
+
+    if metrics:
+        performance_html = f"""<div class="panel tone-violet"><h2>Performance and cost</h2>
+<div class="metrics">
+<div class="metric"><strong>Model:</strong> {escape_html(metrics.get("model", model))}</div>
+<div class="metric"><strong>Prompt:</strong> {escape_html(PROMPT_DISPLAY_NAMES.get(prompt_version, metrics.get("prompt_name", PROMPT_VERSIONS[prompt_version])))}</div>
+<div class="metric"><strong>Input tokens:</strong> {metrics.get("input_tokens", 0)}</div>
+<div class="metric"><strong>Output tokens:</strong> {metrics.get("output_tokens", 0)}</div>
+<div class="metric"><strong>Total tokens:</strong> {metrics.get("total_tokens", 0)}</div>
+<div class="metric"><strong>Latency:</strong> {metrics.get("latency_seconds", 0)} seconds ({metrics.get("latency_ms", 0)} ms)</div>
+<div class="metric"><strong>Estimated input cost:</strong> {money(metrics.get("input_cost"))}</div>
+<div class="metric"><strong>Estimated output cost:</strong> {money(metrics.get("output_cost"))}</div>
+<div class="metric"><strong>Estimated total cost:</strong> {money(metrics.get("total_cost"))}</div>
+</div>
+<p class="muted">Costs are estimates based on the prices configured in the code.</p>
+</div>"""
+    else:
+        performance_html = (
+            '<div class="panel tone-violet"><h2>Performance and cost</h2>'
+            '<p class="muted">You confirmed the first assessment, so no additional model call was made.</p></div>'
+        )
+
+
+    if stage == "initial":
+        hero_html = hero(
+            f"Assessment: {area_name}",
+            "Your answers placed on the Map of Consciousness — a conceptual reflection, not a diagnosis.",
+        )
+        comparison_html = ""
+        feedback_html = render_feedback_form(conversation_id, assessment, model, prompt_version)
+    else:
+        hero_html = hero(
+            f"Final assessment: {area_name}",
+            "Your eight answers and your feedback, assessed together by the same model.",
+        )
+        comparison_html = render_comparison(previous, assessment, feedback)
+        feedback_html = ""
+
+    body = f"""
+{hero_html}
+<section class="level-hero{light_class}" style="--band:{band_color}">
+<div class="level-num">{escape_html(level)}<small>Reference value</small></div>
+<div class="level-body">
+<div class="brand">Primary emotional state</div>
+<h2>{escape_html(state)}</h2>
+<p><strong>Secondary:</strong> {escape_html(secondary_text)}</p>
+<div class="meter" role="img" aria-label="Confidence {confidence:.2f}"><span style="width:{confidence_pct:.0f}%"></span></div>
+<small style="color:inherit;opacity:.85">Confidence: {confidence:.2f}</small>
+</div>
+</section>
+{comparison_html}
+<div class="panel {tone_class}"><h2>Explanation</h2><p>{escape_html(assessment["explanation"])}</p></div>
+<div class="panel {tone_class}"><h2>Your position on the Map of Consciousness</h2>
+{render_consciousness_map(current_index, potential_indices)}
+</div>
+{growth_html}
+<div class="panel {tone_class}"><h2>Evidence from your answers</h2><ul class="evidence">{evidence_html}</ul></div>
+<div class="panel tone-green"><h2>Reflection and action suggestions</h2>
+<p class="muted">Your path from <strong>{escape_html(state)}</strong> toward your potentials — one step at a time. The key action of each step is highlighted.</p>
+{recommendations_html}</div>
+{feedback_html}
+{rag_panel}
+{performance_html}
+<div class="intro"><strong>Note:</strong> The Hawkins model is a conceptual/spiritual framework, not a scientifically validated measurement instrument or a diagnosis.</div>
+<div class="actions">
+<a class="button" href="/api/anamnesis/answers?conversation_id={conversation_id}">Choose model or prompt again</a>
+<a class="button secondary" href="/api/anamnesis/">Start a new anamnesis</a>
+</div>
+"""
+    return page("Assessment - Letting Go AI", body)
 
 
 @router.get("/", response_class=HTMLResponse)
@@ -355,8 +1350,12 @@ async def anamnesis_form():
         {key: value["name"] for key, value in LIFE_AREAS.items()},
         ensure_ascii=False,
     )
+    area_keywords_json = __import__("json").dumps(
+        {key: value["keywords"] for key, value in LIFE_AREAS.items()},
+        ensure_ascii=False,
+    )
     body = f"""
-<h1>Letting Go AI</h1>
+{hero("Letting Go AI", "A guided reflection on one area of your life, oriented on David R. Hawkins' Map of Consciousness.")}
 <div class="intro">
 <p>For testing, the profile fields and all eight answers are prefilled with sample data. Select any life area to load its eight sample answers. You can edit all fields before submitting.</p>
 <p class="muted">The prefilled profile is test data, not a statement about the current user.</p>
@@ -364,29 +1363,35 @@ async def anamnesis_form():
 not a psychological diagnosis or scientifically validated measurement.</p>
 </div>
 <form action="/api/anamnesis/submit" method="post">
-<div class="panel">
-<h2>1. Select a life area</h2>
+<div class="panel tone-orange">
+<h2><span class="step">1</span>Select a life area</h2>
 <div class="field"><label for="life_area">Life area</label>
 <select id="life_area" name="life_area" required>
 {area_options}
 </select></div>
-<p id="area_description"></p>
+<div class="area-desc"><span id="area_description"></span><div class="chips" id="area_keywords"></div></div>
 </div>
-<div class="panel">
-<h2>2. About you</h2>
-<div class="field"><label for="age">Age</label><input type="number" id="age" name="age" min="1" max="120" value="40" required></div>
+<div class="panel tone-yellow">
+<h2><span class="step">2</span>About you</h2>
+<div class="grid-2">
+<div class="field"><label for="age">Age</label><input type="number" id="age" name="age" min="1" max="120" value="41" required></div>
 <div class="field"><label for="gender">Gender</label>
 <select id="gender" name="gender" required>
 <option value="">Please select</option><option value="female">Female</option>
 <option value="male" selected>Male</option><option value="diverse">Diverse</option>
 <option value="prefer_not_to_say">Prefer not to say</option></select></div>
-<div class="field"><label for="occupation">Current or most recent occupation</label><input id="occupation" name="occupation" value="IT software engineer" required></div>
+<div class="field"><label for="occupation">Current or most recent occupation</label><input id="occupation" name="occupation" value="AI: Engineer &amp; Project Manager" required></div>
 <div class="field"><label for="employment_status">Employment status</label>
 <select id="employment_status" name="employment_status" required>
 <option value="">Please select</option><option value="employed">Employed</option>
-<option value="self_employed">Self-employed</option><option value="unemployed" selected>Unemployed</option>
+<option value="self_employed">Self-employed</option><option value="unemployed">Unemployed</option>
 <option value="student">Student</option><option value="retired">Retired</option>
-<option value="other">Other</option></select></div>
+<option value="other" selected>Other</option></select>
+<div class="field other-field" id="employment_other_field">
+<label for="employment_status_other">Please specify</label>
+<input id="employment_status_other" name="employment_status_other" maxlength="100" value="Successfull Job Seeker & Finder"
+placeholder="e.g. In a full-time IT training program, parental leave, mini-job">
+</div></div>
 <div class="field"><label for="education">Highest level of education</label><input id="education" name="education" value="Master&#39;s degree" required></div>
 <div class="field"><label for="relationship_status">Relationship status</label>
 <select id="relationship_status" name="relationship_status" required>
@@ -394,21 +1399,40 @@ not a psychological diagnosis or scientifically validated measurement.</p>
 <option value="relationship">In a relationship</option><option value="married">Married</option>
 <option value="divorced">Divorced</option><option value="widowed">Widowed</option>
 <option value="prefer_not_to_say">Prefer not to say</option></select></div>
+</div>
 <p class="muted">This information is context only and must not determine the emotional assessment on its own.</p>
 </div>
-<div class="panel">
-<h2>3. Answer the anamnesis questions</h2>
+<div class="panel tone-green">
+<h2><span class="step">3</span>Answer the anamnesis questions</h2>
 <p class="muted">Selected life area: <strong id="selected_life_area"></strong></p>
 <p>Answer as concretely as feels right to you. The examples are only suggestions.</p>
 <div id="questions"></div>
+{ADDITIONAL_FIELD_HTML}
 </div>
-<button type="submit">Save answers and continue</button>
+<div class="actions"><button type="submit">Save answers and continue →</button></div>
 </form>
 <script>
 const questions = {questions_json};
 const sampleAnswers = {sample_answers_json};
 const descriptions = {descriptions_json};
 const areaNames = {area_names_json};
+const areaKeywords = {area_keywords_json};
+
+// "Other" employment status → show a free-text field and make it required.
+(function () {{
+  const select = document.getElementById("employment_status");
+  const field = document.getElementById("employment_other_field");
+  const input = document.getElementById("employment_status_other");
+  function toggleOther() {{
+    const isOther = select.value === "other";
+    field.hidden = !isOther;
+    input.required = isOther;
+    if (isOther && document.activeElement === select) input.focus();
+  }}
+  select.addEventListener("change", toggleOther);
+  field.hidden = select.value !== "other";
+  input.required = select.value === "other";
+}})();
 const selector = document.getElementById("life_area");
 const questionsContainer = document.getElementById("questions");
 const answersByArea = {{}};
@@ -433,11 +1457,13 @@ function renderQuestions() {{
   const key = selector.value;
   document.getElementById("area_description").textContent = descriptions[key];
   document.getElementById("selected_life_area").textContent = areaNames[key];
+  document.getElementById("area_keywords").innerHTML = (areaKeywords[key] || [])
+    .map((k) => `<span class="chip">${{escapeHtml(k)}}</span>`).join("");
 
   const answers = answersByArea[key] || sampleAnswers[key];
   questionsContainer.innerHTML = questions[key].map((q, i) => `
-    <div class="field">
-      <label for="q${{i+1}}">${{i+1}}. ${{escapeHtml(q)}}</label>
+    <div class="question">
+      <label for="q${{i+1}}"><span class="qnum">${{i+1}}</span><span>${{escapeHtml(q)}}</span></label>
       <textarea id="q${{i+1}}" name="q${{i+1}}" required>${{escapeHtml(answers[i] || "")}}</textarea>
       <div class="example">Prefilled sample answer for testing. You can edit this answer before submitting.</div>
     </div>`).join("");
@@ -460,6 +1486,7 @@ async def submit_anamnesis(
     employment_status: str = Form(...),
     education: str = Form(...),
     relationship_status: str = Form(...),
+    employment_status_other: str = Form(""),
     q1: str = Form(...),
     q2: str = Form(...),
     q3: str = Form(...),
@@ -468,11 +1495,24 @@ async def submit_anamnesis(
     q6: str = Form(...),
     q7: str = Form(...),
     q8: str = Form(...),
+    q9: str = Form(""),
 ):
     key = normalize_life_area(life_area)
     answers = [q1, q2, q3, q4, q5, q6, q7, q8]
     if any(not answer.strip() for answer in answers):
         return page("Missing answer", "<h1>Please answer all eight questions.</h1><a class='button' href='/api/anamnesis/'>Go back</a>")
+
+    # "Other" + free text is stored in the existing column, e.g. "Other: parental leave",
+    # so it is shown on the answers page and included in the assessment prompt.
+    if employment_status == "other":
+        other_text = " ".join(employment_status_other.split())[:100]
+        if not other_text:
+            return page(
+                "Missing employment status",
+                "<h1>Please describe your employment status.</h1>"
+                "<a class='button' href='javascript:history.back()'>Go back</a>",
+            )
+        employment_status = f"Other: {other_text}"
 
     connection = get_connection()
     try:
@@ -495,6 +1535,13 @@ async def submit_anamnesis(
                 """INSERT INTO messages (conversation_id, question_id, role, content)
                    VALUES (?, ?, 'user', ?)""",
                 (conversation_id, question_id, answer.strip()),
+            )
+        additional_notes = q9.strip()[:3000]
+        if additional_notes:
+            cursor.execute(
+                """INSERT INTO messages (conversation_id, question_id, role, content)
+                   VALUES (?, ?, 'user', ?)""",
+                (conversation_id, ADDITIONAL_QUESTION_ID, additional_notes),
             )
         connection.commit()
     except Exception:
@@ -534,7 +1581,7 @@ async def get_anamnesis_answers(conversation_id: int):
             """SELECT question_id, content, created_at
                FROM messages
                WHERE conversation_id = ? AND role = 'user'
-                 AND question_id IS NOT NULL
+                 AND question_id BETWEEN 1 AND 8
                ORDER BY question_id""",
             (conversation_id,),
         )
@@ -546,27 +1593,55 @@ async def get_anamnesis_answers(conversation_id: int):
         return page("Incomplete anamnesis", "<h1>Exactly eight answers were not found.</h1>")
 
     body = f"""
-<h1>Your anamnesis: {escape_html(area_name)}</h1>
-<div class="panel"><h2>Profile</h2>
-<p><strong>Age:</strong> {escape_html(conversation[3])}</p>
-<p><strong>Gender:</strong> {escape_html(str(conversation[4]).replace("_", " ").title())}</p>
-<p><strong>Current or most recent occupation:</strong> {escape_html(conversation[5])}</p>
-<p><strong>Employment status:</strong> {escape_html(str(conversation[6]).replace("_", " ").title())}</p>
-<p><strong>Highest level of education:</strong> {escape_html(conversation[7])}</p>
-<p><strong>Relationship status:</strong> {escape_html(str(conversation[8]).replace("_", " ").title())}</p></div>
-<h2>Your answers</h2>
+{hero(f"Your anamnesis: {area_name}", "Review your answers, then choose a model and prompt for the assessment.")}
+<div class="panel tone-yellow"><h2><span class="step">✓</span>Profile</h2>
+<dl class="profile">
+<div><dt>Age</dt><dd>{escape_html(conversation[3])}</dd></div>
+<div><dt>Gender</dt><dd>{escape_html(str(conversation[4]).replace("_", " ").title())}</dd></div>
+<div><dt>Current or most recent occupation</dt><dd>{escape_html(conversation[5])}</dd></div>
+<div><dt>Employment status</dt><dd>{escape_html(format_employment_status(conversation[6]))}</dd></div>
+<div><dt>Highest level of education</dt><dd>{escape_html(conversation[7])}</dd></div>
+<div><dt>Relationship status</dt><dd>{escape_html(str(conversation[8]).replace("_", " ").title())}</dd></div>
+</dl></div>
+<div class="panel tone-green"><h2><span class="step">✓</span>Your answers</h2>
 """
     for question_id, answer, created_at in rows:
         question_text = QUESTIONS[key][question_id - 1]
-        body += f"""<div class="panel">
-<h3>{question_id}. {escape_html(question_text)}</h3>
-<p style="white-space:pre-wrap">{escape_html(answer)}</p>
+        body += f"""<div class="question">
+<h3 style="display:flex;gap:12px"><span class="qnum">{question_id}</span><span>{escape_html(question_text)}</span></h3>
+<p>{escape_html(answer)}</p>
 <small>Saved: {escape_html(created_at)}</small></div>"""
+    additional_notes = load_additional_notes(conversation_id)
+    if additional_notes:
+        body += f"""<div class="question extra-question">
+<h3 style="display:flex;gap:12px"><span class="qnum">+</span><span>{escape_html(ADDITIONAL_QUESTION)}</span></h3>
+<p>{escape_html(additional_notes)}</p></div>"""
+    body += "</div>"
 
-    model_options = "".join(
-        f'<option value="{escape_html(model)}">{escape_html(label)}</option>'
-        for model, label in OPENAI_MODELS.items()
-    )
+    default_model = DEFAULT_MODEL if DEFAULT_MODEL in OPENAI_MODELS else next(iter(OPENAI_MODELS))
+    model_cards = []
+    for model, label in OPENAI_MODELS.items():
+        info = MODEL_DESCRIPTIONS.get(model, {})
+        provider = PROVIDER_LABELS.get(MODEL_PROVIDERS.get(model, ""), "")
+        price = MODEL_PRICING.get(model)
+        badges = [
+            info.get("reasoning"),
+            info.get("speed"),
+            f'${price["input"]:g} / ${price["output"]:g} per 1M tokens (in/out)' if price else None,
+        ]
+        badges_html = "".join(
+            f'<span class="badge">{escape_html(badge)}</span>' for badge in badges if badge
+        )
+        provider_html = f'<span class="badge provider">{escape_html(provider)}</span>' if provider else ""
+        model_cards.append(
+            f"""<label class="prompt-option model-option">
+<input type="radio" name="model" value="{escape_html(model)}" required {"checked" if model == default_model else ""}>
+<strong>{escape_html(label)}</strong> {provider_html}
+<span class="prompt-description">{escape_html(info.get("analysis", "Text-generation model for the assessment."))}</span>
+<span class="badges">{badges_html}</span>
+</label>"""
+        )
+    model_options = "".join(model_cards)
     prompt_options = "".join(
         f"""<label class="prompt-option" tabindex="0">
 <input type="radio" name="prompt_version" value="{escape_html(version)}" required {"checked" if version == "baseline" else ""}>
@@ -577,18 +1652,18 @@ async def get_anamnesis_answers(conversation_id: int):
         for version, label in PROMPT_VERSIONS.items()
     )
     body += f"""
-<div class="panel">
-<h2>4. Configure and start the assessment</h2>
+<div class="panel tone-blue">
+<h2><span class="step">4</span>Configure and start the assessment</h2>
 <form action="/api/anamnesis/assess" method="post">
 <input type="hidden" name="conversation_id" value="{conversation_id}">
-<div class="field"><label for="model">Assessment model (text generation)</label>
-<select id="model" name="model" required>{model_options}</select>
-<p class="muted">Choose one of the available text-generation models for the assessment. The embedding model used for RAG retrieval is configured separately.</p></div>
+<div class="field"><span><strong>Assessment model (text generation)</strong> — how each model is expected to read your eight answers.</span>
+<div class="prompt-options model-options">{model_options}</div>
+<p class="muted">The descriptions are qualitative tendencies, not measured results. Compare models on the same anamnesis to see the differences. The embedding model used for RAG retrieval is configured separately.</p></div>
 <div class="field"><span><strong>Prompt version</strong> — hover over a prompt to preview its full instructions.</span>
 <div class="prompt-options">{prompt_options}</div></div>
-<button type="submit">Start assessment</button>
+<button type="submit">Start assessment →</button>
 </form></div>
-<a class="button" href="/api/anamnesis/">Start a new anamnesis</a>
+<a class="button secondary" href="/api/anamnesis/">Start a new anamnesis</a>
 """
     return page("Your answers - Letting Go AI", body)
 
@@ -596,7 +1671,7 @@ async def get_anamnesis_answers(conversation_id: int):
 @router.post("/assess", response_class=HTMLResponse)
 async def assess_anamnesis(
     conversation_id: int = Form(...),
-    model: str = Form("gpt-4o-mini"),
+    model: str = Form("gpt-5-mini"),
     prompt_version: str = Form("baseline"),
 ):
     if model not in OPENAI_MODELS:
@@ -627,7 +1702,7 @@ async def assess_anamnesis(
             """SELECT question_id, content
                FROM messages
                WHERE conversation_id = ? AND role = 'user'
-                 AND question_id IS NOT NULL
+                 AND question_id BETWEEN 1 AND 8
                ORDER BY question_id""",
             (conversation_id,),
         )
@@ -639,6 +1714,7 @@ async def assess_anamnesis(
         return page("Incomplete anamnesis", "<h1>Exactly eight answers are required for this assessment.</h1>")
 
     answers = [row[1] for row in rows]
+    additional_notes = load_additional_notes(conversation_id)
     try:
         assessment = analyze_work_anamnesis(
             age=conversation[3],
@@ -651,6 +1727,7 @@ async def assess_anamnesis(
             model=model,
             prompt_version=prompt_version,
             life_area=area_name,
+            additional_notes=additional_notes,
         )
     except Exception as exc:
         # Show a readable error without exposing internal details to a user.
@@ -661,108 +1738,136 @@ async def assess_anamnesis(
             f"<a class='button' href='/api/anamnesis/answers?conversation_id={conversation_id}'>Back to selection</a>",
         )
 
-    state = assessment["primary_emotional_state"]
-    secondary = assessment["secondary_emotional_states"]
-    level = assessment["consciousness_level"]
-    confidence = assessment["confidence"]
-    metrics = assessment.get("metrics", {})
-    evidence_html = "".join(
-        f"<li>{escape_html(item)}</li>" for item in assessment["main_evidence"]
-    ) or "<li>No specific evidence was returned.</li>"
-
-    # Try RAG first. Keep the existing static recommendations as a fallback.
-    rag_sources = []
-    rag_metrics = {}
-    rag_error = None
-    try:
-        rag_result = build_recommendations_with_rag(
-            assessment=assessment, answers=answers, life_area=area_name, model=model
-        )
-        recommendations = rag_result.get("recommendations", [])
-        rag_sources = rag_result.get("rag_sources", [])
-        rag_metrics = rag_result.get("rag_metrics", {})
-    except Exception as exc:
-        recommendations = []
-        rag_error = str(exc)
-
-    if not recommendations:
-        try:
-            recommendations = get_recommendations(state)
-        except Exception:
-            recommendations = []
-
-    recommendations_html = ""
-    if isinstance(recommendations, dict):
-        recommendations_html = "<ul>" + "".join(
-            f"<li>{escape_html(item)}</li>" for item in recommendations.values()
-        ) + "</ul>"
-    elif isinstance(recommendations, (list, tuple)):
-        items_html = []
-        for item in recommendations:
-            if isinstance(item, dict):
-                text = escape_html(item.get("text", ""))
-                source_ids = item.get("source_ids", [])
-                source_text = escape_html(", ".join(source_ids)) if source_ids else "not specified"
-                items_html.append(f"<li>{text}<br><small>Knowledge source IDs: {source_text}</small></li>")
-            else:
-                items_html.append(f"<li>{escape_html(item)}</li>")
-        recommendations_html = "<ul>" + "".join(items_html) + "</ul>"
-    elif recommendations:
-        recommendations_html = f"<p>{escape_html(recommendations)}</p>"
-    else:
-        recommendations_html = "<p>No recommendations were returned.</p>"
-
-    rag_sources_html = "".join(
-        f"<li>{escape_html(item.get('title', item.get('id', 'Unknown source')))} "
-        f"(similarity: {float(item.get('similarity', 0)):.3f}; ID: {escape_html(item.get('id', ''))})</li>"
-        for item in rag_sources
-    ) or "<li>No knowledge chunks retrieved.</li>"
-    rag_status = (
-        "<p class='muted'>RAG retrieval and grounded recommendation generation completed.</p>"
-        if rag_sources and not rag_error
-        else f"<p class='muted'>RAG unavailable; fallback recommendations may be shown. {escape_html(rag_error or '')}</p>"
+    return render_result(
+        conversation_id=conversation_id,
+        area_name=area_name,
+        answers=answers,
+        assessment=assessment,
+        model=model,
+        prompt_version=prompt_version,
     )
-    rag_panel = f"""
-<div class="panel"><h2>RAG retrieval and sources</h2>
-{rag_status}
-<p><strong>Retrieved knowledge chunks:</strong> {rag_metrics.get('rag_context_chunks', len(rag_sources))}</p>
-<p><strong>Recommendation generation latency:</strong> {rag_metrics.get('rag_generation_latency_ms', 0)} ms</p>
-<ul>{rag_sources_html}</ul>
-</div>
-"""
 
-    def money(value):
-        if value is None:
-            return "Not available"
-        return f"${value:.8f} USD"
 
-    secondary_text = ", ".join(secondary) if secondary else "None specified"
-    body = f"""
-<h1>Assessment: {escape_html(area_name)}</h1>
-<div class="panel">
-<p><strong>Primary emotional state:</strong> {escape_html(state)}</p>
-<p><strong>Conceptual reference value:</strong> {level}</p>
-<p><strong>Secondary emotional states:</strong> {escape_html(secondary_text)}</p>
-<p><strong>Confidence:</strong> {confidence:.2f}</p>
-<p><strong>Explanation:</strong> {escape_html(assessment["explanation"])}</p>
-</div>
-<div class="panel"><h2>Evidence from your answers</h2><ul class="evidence">{evidence_html}</ul></div>
-<div class="panel"><h2>Reflection and action suggestions</h2>{recommendations_html}</div>
-{rag_panel}
-<div class="panel"><h2>Performance and cost</h2>
-<div class="metric"><strong>Model:</strong> {escape_html(metrics.get("model", model))}</div>
-<div class="metric"><strong>Prompt:</strong> {escape_html(PROMPT_DISPLAY_NAMES.get(prompt_version, metrics.get("prompt_name", PROMPT_VERSIONS[prompt_version])))}</div>
-<div class="metric"><strong>Input tokens:</strong> {metrics.get("input_tokens", 0)}</div>
-<div class="metric"><strong>Output tokens:</strong> {metrics.get("output_tokens", 0)}</div>
-<div class="metric"><strong>Total tokens:</strong> {metrics.get("total_tokens", 0)}</div>
-<div class="metric"><strong>Latency:</strong> {metrics.get("latency_seconds", 0)} seconds ({metrics.get("latency_ms", 0)} ms)</div>
-<div class="metric"><strong>Estimated input cost:</strong> {money(metrics.get("input_cost"))}</div>
-<div class="metric"><strong>Estimated output cost:</strong> {money(metrics.get("output_cost"))}</div>
-<div class="metric"><strong>Estimated total cost:</strong> {money(metrics.get("total_cost"))}</div>
-<p class="muted">Costs are estimates based on the prices configured in the code.</p>
-</div>
-<div class="intro"><strong>Note:</strong> The Hawkins model is a conceptual/spiritual framework, not a scientifically validated measurement instrument or a diagnosis.</div>
-<a class="button" href="/api/anamnesis/answers?conversation_id={conversation_id}">Choose model or prompt again</a>
-<a class="button" href="/api/anamnesis/">Start a new anamnesis</a>
-"""
-    return page("Assessment - Letting Go AI", body)
+@router.post("/refine", response_class=HTMLResponse)
+async def refine_anamnesis(
+    conversation_id: int = Form(...),
+    model: str = Form(...),
+    prompt_version: str = Form(...),
+    previous_assessment: str = Form(...),
+    fit_primary: str = Form(...),
+    fit_secondary: str = Form(...),
+    fit_explanation: str = Form(...),
+    suggested_state: str = Form(""),
+    refinement_text: str = Form(""),
+):
+    if model not in OPENAI_MODELS:
+        raise HTTPException(status_code=400, detail="Unknown model selected.")
+    if prompt_version not in PROMPT_VERSIONS:
+        raise HTTPException(status_code=400, detail="Unknown prompt version selected.")
+    fits = [fit_primary, fit_secondary, fit_explanation]
+    if any(value not in FIT_LABELS for value in fits):
+        raise HTTPException(status_code=400, detail="Invalid feedback value.")
+    if suggested_state and suggested_state not in EMOTIONAL_STATES:
+        suggested_state = ""
+
+    try:
+        previous = json.loads(previous_assessment)
+        if previous.get("primary_emotional_state") not in CONSCIOUSNESS_LEVEL_BY_NAME:
+            raise ValueError
+    except (ValueError, AttributeError):
+        return page("Invalid request", "<h1>The first assessment could not be read. Please run the assessment again.</h1>")
+
+    conversation, answers_or_error = load_anamnesis(conversation_id)
+    if conversation is None:
+        return answers_or_error
+    answers = answers_or_error
+    area_name = conversation[2]
+
+    feedback = {
+        "fit_primary": fit_primary,
+        "fit_secondary": fit_secondary,
+        "fit_explanation": fit_explanation,
+        "suggested_state": suggested_state,
+        "refinement_text": refinement_text.strip()[:2000],
+        "model": model,
+        "prompt_version": prompt_version,
+        "first_primary_state": previous["primary_emotional_state"],
+    }
+    back_link = (
+        "<a class='button secondary' href='javascript:history.back()'>Back to the result</a>"
+    )
+
+    if all(value == "yes" for value in fits):
+        # Everything fits: the first assessment becomes the final result, no new model call.
+        feedback["confirmed"] = True
+        save_feedback(conversation_id, feedback)
+        final = dict(previous)
+        final["metrics"] = {}
+    else:
+        if not feedback["refinement_text"] and not suggested_state:
+            return page(
+                "Refinement missing",
+                "<h1>Please describe what is missing or different.</h1>"
+                "<p>The text helps the model to refine your assessment.</p>" + back_link,
+            )
+        if refine_assessment is None:
+            return page("Refinement unavailable", "<h1>The refinement needs the updated ai_assessment.py.</h1>")
+        try:
+            final = refine_assessment(
+                age=conversation[3],
+                gender=conversation[4],
+                occupation=conversation[5],
+                employment_status=conversation[6],
+                education=conversation[7],
+                relationship_status=conversation[8],
+                answers=answers,
+                previous_assessment=previous,
+                feedback=feedback,
+                model=model,
+                prompt_version=prompt_version,
+                life_area=area_name,
+                additional_notes=load_additional_notes(conversation_id),
+            )
+        except Exception as exc:
+            return page(
+                "Refinement failed",
+                "<h1>The final assessment could not be completed.</h1>"
+                f"<p>{escape_html(str(exc))}</p>" + back_link,
+            )
+        feedback["final_primary_state"] = final["primary_emotional_state"]
+        save_feedback(conversation_id, feedback)
+
+    return render_result(
+        conversation_id=conversation_id,
+        area_name=area_name,
+        answers=answers,
+        assessment=final,
+        model=model,
+        prompt_version=prompt_version,
+        stage="final",
+        previous=previous,
+        feedback=feedback,
+    )
+
+
+@router.post("/suggest-topics")
+async def suggest_topics(life_area: str = Form(...), answers: str = Form(...)):
+    """Topic ideas for the optional Q9 field, derived from the eight answers."""
+    key = normalize_life_area(life_area)
+    if key not in LIFE_AREAS:
+        raise HTTPException(status_code=400, detail="Unknown life area.")
+    try:
+        answer_list = [str(answer)[:3000] for answer in json.loads(answers)]
+    except (ValueError, TypeError):
+        raise HTTPException(status_code=400, detail="Invalid answers.")
+    if len(answer_list) != 8 or any(not answer.strip() for answer in answer_list):
+        raise HTTPException(status_code=400, detail="Eight answers are required.")
+
+    if suggest_additional_topics is not None:
+        try:
+            result = suggest_additional_topics(LIFE_AREAS[key]["name"], answer_list)
+            if result.get("topics"):
+                return JSONResponse({"topics": result["topics"], "source": "ai"})
+        except Exception:
+            pass  # fall back to the life area's keywords
+    return JSONResponse({"topics": fallback_topics(key, answer_list), "source": "fallback"})

@@ -1,7 +1,7 @@
 """Integration adapter: call this after the existing assessment has completed."""
 from backend.services.rag import retrieve_context, generate_rag_recommendations
 
-def build_recommendations_with_rag(assessment, answers, life_area="Work", model="gpt-4o-mini"):
+def build_recommendations_with_rag(assessment, answers, life_area="Work", model="gpt-5-mini"):
     state = assessment.get("primary_emotional_state", "Fear")
     evidence = assessment.get("main_evidence", [])
     summary = (

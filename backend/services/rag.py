@@ -249,7 +249,7 @@ def generate_rag_recommendations(
     life_area: str,
     emotional_state: str,
     retrieved_chunks: list[dict[str, Any]],
-    model: str = "gpt-4o-mini",
+    model: str = "gpt-5-mini",
 ) -> dict[str, Any]:
     """Generate complete reflection/action suggestions and return RAG metrics.
 

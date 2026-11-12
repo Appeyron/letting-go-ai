@@ -2,6 +2,7 @@
 Letting Go AI - AI Assessment Service.
 
 Supports twelve life areas, two prompt versions, three OpenAI models,
+three Anthropic Claude models and Google Gemini 3.8 Flash,
 structured output validation, token usage, latency, and estimated API cost.
 
 The Hawkins framework is conceptual and is not a scientifically validated
@@ -13,27 +14,150 @@ import os
 import time
 from pathlib import Path
 
+import copy
+
 from dotenv import load_dotenv
 from openai import OpenAI
+
+try:  # Optional: only needed when a Claude model is selected.
+    from anthropic import Anthropic
+except ImportError:  # pragma: no cover
+    Anthropic = None
+
+try:  # Optional: only needed when a Gemini model is selected.
+    from google import genai
+except ImportError:  # pragma: no cover
+    genai = None
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 ENV_FILE = PROJECT_ROOT / ".env"
 load_dotenv(dotenv_path=ENV_FILE)
 
-OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+OPENAI_MODEL = os.getenv(
+    "ASSESSMENT_MODEL",
+    os.getenv("OPENAI_MODEL", "gpt-5-mini"),
+)
 
-OPENAI_MODELS = {
+OPENAI_ONLY_MODELS = {
     "gpt-4o-mini": "GPT-4o mini",
     "gpt-4.1-mini": "GPT-4.1 mini",
     "gpt-5-mini": "GPT-5 mini",
 }
 
+CLAUDE_MODELS = {
+    "claude-haiku-5-5": "Claude Haiku 5.5",
+    "claude-sonnet-5-5": "Claude Sonnet 5.5",
+    "claude-opus-5-5": "Claude Opus 5.5",
+}
+
+GEMINI_MODELS = {
+    "gemini-3.8-flash": "Gemini 3.8 Flash",
+}
+
+# Provider per model ID: decides which API client is used.
+MODEL_PROVIDERS = {
+    **{model: "openai" for model in OPENAI_ONLY_MODELS},
+    **{model: "anthropic" for model in CLAUDE_MODELS},
+    **{model: "google" for model in GEMINI_MODELS},
+}
+PROVIDER_NAMES = {"openai": "OpenAI", "anthropic": "Anthropic", "google": "Google Gemini"}
+
+# All selectable models. The name OPENAI_MODELS is kept because the router
+# imports it for the model dropdown and for validation.
+OPENAI_MODELS = {**OPENAI_ONLY_MODELS, **CLAUDE_MODELS, **GEMINI_MODELS}
+AVAILABLE_MODELS = OPENAI_MODELS
+
 # Approximate USD prices per one million tokens; verify current pricing.
+# Claude Haiku 5.5: rate for prompts up to 100K tokens (longer prompts cost more).
 MODEL_PRICING = {
     "gpt-4o-mini": {"input": 0.15, "output": 0.60},
     "gpt-4.1-mini": {"input": 0.40, "output": 1.60},
     "gpt-5-mini": {"input": 0.25, "output": 2.00},
+    "claude-haiku-5-5": {"input": 0.10, "output": 0.50},
+    "claude-sonnet-5-5": {"input": 2.00, "output": 10.00},
+    "claude-opus-5-5": {"input": 4.00, "output": 20.00},
+    # Introductory price until 2026-12-31; from 2027-01-01: input 1.50, output 7.50.
+    "gemini-3.8-flash": {"input": 0.75, "output": 3.75},
 }
+
+# UI descriptions: how each model is expected to approach the anamnesis
+# (eight answers → one primary state on the Hawkins scale). These are
+# qualitative tendencies based on model class, not measured results; compare
+# models on your own test cases before drawing conclusions.
+MODEL_DESCRIPTIONS = {
+    "gpt-4o-mini": {
+        "reasoning": "No reasoning step",
+        "speed": "Very fast",
+        "analysis": (
+            "Classifies directly from the wording of the answers. Tends to follow "
+            "explicit emotion words (e.g. 'anxious' → Fear) and may miss quieter "
+            "patterns or contradictions across Q1–Q8. Useful as a cheap baseline."
+        ),
+    },
+    "gpt-4.1-mini": {
+        "reasoning": "No reasoning step",
+        "speed": "Fast",
+        "analysis": (
+            "Strong at following structured instructions, so it applies the rules "
+            "of Prompt B (evidence first, demographics only as context) reliably. "
+            "Interpretation stays close to the text; mixed states are named but "
+            "weighed less deeply."
+        ),
+    },
+    "gpt-5-mini": {
+        "reasoning": "Reasoning model",
+        "speed": "Moderate",
+        "analysis": (
+            "Thinks before answering and weighs the overall pattern rather than "
+            "the most frequent emotion word. Better at noticing when, for example, "
+            "fear and emerging courage both appear, and at lowering confidence for "
+            "ambiguous answers."
+        ),
+    },
+    "claude-haiku-5-5": {
+        "reasoning": "Adaptive thinking (default effort: medium)",
+        "speed": "Fastest Claude model",
+        "analysis": (
+            "Built for classification and extraction at low cost. Gives a clear "
+            "primary state with short, answer-based evidence. A good choice for "
+            "many test runs; for subtle or conflicting answers the larger Claude "
+            "models go deeper."
+        ),
+    },
+    "claude-sonnet-5-5": {
+        "reasoning": "Adaptive thinking (default effort: high)",
+        "speed": "Fast",
+        "analysis": (
+            "Balances depth and speed. Separates the external situation from the "
+            "user's interpretation of it, links evidence to specific questions, and "
+            "explains the choice of primary vs. secondary states in calm, "
+            "nonjudgmental language."
+        ),
+    },
+    "claude-opus-5-5": {
+        "reasoning": "Adaptive thinking, always on (default effort: medium)",
+        "speed": "Slower",
+        "analysis": (
+            "The most thorough Claude option. Expected to handle layered or "
+            "contradictory answers best, e.g. self-criticism next to growing "
+            "acceptance, and to justify confidence carefully. Highest cost per "
+            "assessment in this list."
+        ),
+    },
+    "gemini-3.8-flash": {
+        "reasoning": "Thinking model (default level: medium)",
+        "speed": "Fast",
+        "analysis": (
+            "Google's fast reasoning model. Weighs the answers as a whole before "
+            "choosing a state, similar to the other thinking models, at a low "
+            "price. Availability can vary when the service is under heavy load."
+        ),
+    },
+}
+
+# Upper limit for Claude's response. Claude models think adaptively before
+# answering, and thinking tokens count toward this limit.
+CLAUDE_MAX_TOKENS = int(os.getenv("CLAUDE_MAX_TOKENS", "8000"))
 
 CONSCIOUSNESS_LEVELS = {
     "Shame": 20,
@@ -145,14 +269,32 @@ Keep explanation ideally within 60 words. Avoid repetition and generic advice.
 LABEL-BASED OUTPUT
 Return exactly the supplied JSON schema fields:
 primary_emotional_state, secondary_emotional_states, consciousness_level,
-confidence, main_evidence, explanation.
+confidence, main_evidence, explanation, growth_potentials.
 main_evidence must be grounded in the answers and reference question IDs.
 confidence must be between 0 and 1. Return JSON only, with no extra fields.
 """
 
+# Shared addition for both prompts: growth potentials above the current state.
+GROWTH_POTENTIAL_INSTRUCTIONS = """
+GROWTH POTENTIALS
+Also return growth_potentials: one or two states ABOVE the primary state on
+the scale (Shame 20 … Love 500) for which the answers already show a seed,
+for example a moment of willingness, a first step despite fear, or a
+softer, more accepting view of a situation.
+- Prefer the next reachable state; skip levels only when the answers clearly
+  support it. Order them from lower to higher.
+- evidence: one sentence naming the seed in the answers, with question IDs
+  (Q1–Q8, or F for a refinement). Never invent evidence.
+- steps: two or three small, concrete, realistic steps in the Let-Go spirit
+  (notice the feeling, allow it without judging, release resistance, take one
+  practical action). No forced positivity, no promises of outcomes.
+- Describe potentials as possibilities, not as targets the user must reach.
+- If the primary state is Love or no seed is visible, return an empty list.
+"""
+
 SYSTEM_PROMPTS = {
-    "baseline": SYSTEM_PROMPT,
-    "priority_label": PRIORITY_LABEL_SYSTEM_PROMPT,
+    "baseline": SYSTEM_PROMPT.rstrip() + "\n" + GROWTH_POTENTIAL_INSTRUCTIONS,
+    "priority_label": PRIORITY_LABEL_SYSTEM_PROMPT.rstrip() + "\n" + GROWTH_POTENTIAL_INSTRUCTIONS,
 }
 PROMPT_VERSIONS = {
     "baseline": "Prompt A - Baseline",
@@ -180,6 +322,19 @@ ASSESSMENT_SCHEMA = {
             "items": {"type": "string"},
         },
         "explanation": {"type": "string"},
+        "growth_potentials": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "state": {"type": "string", "enum": EMOTIONAL_STATES},
+                    "evidence": {"type": "string"},
+                    "steps": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["state", "evidence", "steps"],
+                "additionalProperties": False,
+            },
+        },
     },
     "required": [
         "primary_emotional_state",
@@ -188,6 +343,7 @@ ASSESSMENT_SCHEMA = {
         "confidence",
         "main_evidence",
         "explanation",
+        "growth_potentials",
     ],
     "additionalProperties": False,
 }
@@ -202,6 +358,7 @@ def build_assessment_prompt(
     relationship_status,
     answers,
     life_area="Work",
+    additional_notes="",
 ):
     """Build the user prompt for the selected life area."""
     if not isinstance(answers, (list, tuple)) or len(answers) != 8:
@@ -240,6 +397,14 @@ def build_assessment_prompt(
     ]
     for i, (question, answer) in enumerate(zip(question_list, answers), start=1):
         parts.extend([f"Q{i}: {question}", f"Answer: {str(answer).strip()}", ""])
+    notes = str(additional_notes or "").strip()
+    if notes:
+        parts.extend([
+            "Q9 (optional): Anything else about this life area that the questions did not cover?",
+            f"Answer: {notes}",
+            "(Q9 is the user's own addition; treat it as evidence like Q1–Q8 and cite it as Q9.)",
+            "",
+        ])
     parts.append("Assess the answers according to the system instructions.")
     return "\n".join(parts)
 
@@ -253,6 +418,136 @@ def get_openai_client():
     return OpenAI(api_key=api_key)
 
 
+def get_anthropic_client():
+    if Anthropic is None:
+        raise RuntimeError(
+            "The 'anthropic' package is not installed. Run: pip install anthropic"
+        )
+    api_key = os.getenv("ANTHROPIC_API_KEY")
+    if not api_key:
+        raise RuntimeError(
+            f"ANTHROPIC_API_KEY is missing. Add it to the project .env file: {ENV_FILE}"
+        )
+    return Anthropic(api_key=api_key)
+
+
+def get_gemini_client():
+    if genai is None:
+        raise RuntimeError(
+            "The 'google-genai' package is not installed. Run: pip install google-genai"
+        )
+    api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+    if not api_key:
+        raise RuntimeError(
+            f"GEMINI_API_KEY is missing. Add it to the project .env file: {ENV_FILE}"
+        )
+    return genai.Client(api_key=api_key)
+
+
+def build_portable_schema(strip_additional_properties=False):
+    """
+    Copy of ASSESSMENT_SCHEMA for Claude and Gemini structured outputs.
+    The integer enum is removed for compatibility; validate_assessment()
+    sets consciousness_level from the primary state anyway.
+    """
+    schema = copy.deepcopy(ASSESSMENT_SCHEMA)
+    schema["properties"]["consciousness_level"].pop("enum", None)
+    if strip_additional_properties:
+        schema.pop("additionalProperties", None)
+        schema["properties"]["growth_potentials"]["items"].pop("additionalProperties", None)
+    return schema
+
+
+def strip_additional_properties(schema):
+    """Deep copy of a JSON schema without any additionalProperties keys (for Gemini)."""
+    if isinstance(schema, dict):
+        return {k: strip_additional_properties(v) for k, v in schema.items() if k != "additionalProperties"}
+    if isinstance(schema, list):
+        return [strip_additional_properties(v) for v in schema]
+    return schema
+
+
+def build_claude_schema():
+    return build_portable_schema()
+
+
+def call_openai(selected_model, system_prompt, user_prompt, schema=None, schema_name="life_area_emotional_assessment"):
+    """Return (output_text, input_tokens, output_tokens) from OpenAI."""
+    client = get_openai_client()
+    response = client.responses.create(
+        model=selected_model,
+        instructions=system_prompt,
+        input=user_prompt,
+        text={
+            "format": {
+                "type": "json_schema",
+                "name": schema_name,
+                "strict": True,
+                "schema": schema or ASSESSMENT_SCHEMA,
+            }
+        },
+    )
+    usage = getattr(response, "usage", None)
+    input_tokens = getattr(usage, "input_tokens", 0) if usage else 0
+    output_tokens = getattr(usage, "output_tokens", 0) if usage else 0
+    return response.output_text, input_tokens, output_tokens
+
+
+def call_claude(selected_model, system_prompt, user_prompt, schema=None, schema_name=None):
+    """Return (output_text, input_tokens, output_tokens) from Anthropic."""
+    client = get_anthropic_client()
+    response = client.messages.create(
+        model=selected_model,
+        max_tokens=CLAUDE_MAX_TOKENS,
+        system=system_prompt,
+        messages=[{"role": "user", "content": user_prompt}],
+        output_config={
+            "format": {
+                "type": "json_schema",
+                "schema": schema or build_claude_schema(),
+            }
+        },
+    )
+    if getattr(response, "stop_reason", None) == "max_tokens":
+        raise ValueError(
+            "Claude stopped before finishing the assessment. "
+            "Increase CLAUDE_MAX_TOKENS in the .env file."
+        )
+    # The response can also contain thinking blocks; only text blocks hold the JSON.
+    output_text = "".join(
+        block.text for block in response.content if getattr(block, "type", "") == "text"
+    )
+    usage = getattr(response, "usage", None)
+    input_tokens = getattr(usage, "input_tokens", 0) if usage else 0
+    output_tokens = getattr(usage, "output_tokens", 0) if usage else 0
+    return output_text, input_tokens, output_tokens
+
+
+def call_gemini(selected_model, system_prompt, user_prompt, schema=None, schema_name=None):
+    """Return (output_text, input_tokens, output_tokens) from Google Gemini."""
+    client = get_gemini_client()
+    response = client.models.generate_content(
+        model=selected_model,
+        contents=user_prompt,
+        config={
+            "system_instruction": system_prompt,
+            "response_mime_type": "application/json",
+            "response_json_schema": (
+                strip_additional_properties(schema) if schema
+                else build_portable_schema(strip_additional_properties=True)
+            ),
+        },
+    )
+    usage = getattr(response, "usage_metadata", None)
+    input_tokens = (getattr(usage, "prompt_token_count", 0) or 0) if usage else 0
+    # Thinking tokens are billed as output tokens.
+    output_tokens = (
+        (getattr(usage, "candidates_token_count", 0) or 0)
+        + (getattr(usage, "thoughts_token_count", 0) or 0)
+    ) if usage else 0
+    return response.text, input_tokens, output_tokens
+
+
 def calculate_estimated_cost(model, input_tokens, output_tokens):
     pricing = MODEL_PRICING.get(model)
     if pricing is None:
@@ -264,6 +559,51 @@ def calculate_estimated_cost(model, input_tokens, output_tokens):
         "output_cost": output_cost,
         "total_cost": input_cost + output_cost,
     }
+
+
+def next_state_above(state):
+    """The next higher state on the scale, or None at the top."""
+    ordered = sorted(CONSCIOUSNESS_LEVELS, key=CONSCIOUSNESS_LEVELS.get)
+    index = ordered.index(state)
+    return ordered[index + 1] if index + 1 < len(ordered) else None
+
+
+def normalize_growth_potentials(potentials, primary):
+    """
+    Keep at most two valid potentials above the primary state, ordered from
+    lower to higher. Without any, fall back to the next state on the scale
+    (without evidence or steps) so the UI can still show the direction.
+    """
+    primary_level = CONSCIOUSNESS_LEVELS[primary]
+    cleaned, seen = [], set()
+    for item in potentials if isinstance(potentials, list) else []:
+        if not isinstance(item, dict):
+            continue
+        state = item.get("state")
+        if state not in CONSCIOUSNESS_LEVELS or state in seen:
+            continue
+        if CONSCIOUSNESS_LEVELS[state] <= primary_level:
+            continue
+        steps = [str(step).strip() for step in item.get("steps", []) if str(step).strip()][:3]
+        cleaned.append({
+            "state": state,
+            "consciousness_level": CONSCIOUSNESS_LEVELS[state],
+            "evidence": str(item.get("evidence", "")).strip(),
+            "steps": steps,
+        })
+        seen.add(state)
+    cleaned.sort(key=lambda item: item["consciousness_level"])
+    cleaned = cleaned[:2]
+    if not cleaned:
+        fallback = next_state_above(primary)
+        if fallback:
+            cleaned = [{
+                "state": fallback,
+                "consciousness_level": CONSCIOUSNESS_LEVELS[fallback],
+                "evidence": "",
+                "steps": [],
+            }]
+    return cleaned
 
 
 def validate_assessment(assessment):
@@ -304,10 +644,13 @@ def validate_assessment(assessment):
         raise ValueError("main_evidence must be a list.")
     if not isinstance(assessment["explanation"], str):
         raise ValueError("explanation must be a string.")
+    assessment["growth_potentials"] = normalize_growth_potentials(
+        assessment.get("growth_potentials"), primary
+    )
     return assessment
 
 
-def analyze_with_openai(user_prompt, model=None, prompt_version="baseline"):
+def analyze_with_openai(user_prompt, model=None, prompt_version="baseline", extra_instructions=""):
     """Return (assessment, metrics) for one model/prompt combination."""
     if not isinstance(user_prompt, str) or not user_prompt.strip():
         raise ValueError("user_prompt must be a non-empty string.")
@@ -324,38 +667,36 @@ def analyze_with_openai(user_prompt, model=None, prompt_version="baseline"):
             f"Available prompts: {', '.join(PROMPT_VERSIONS)}"
         )
 
-    client = get_openai_client()
+    provider = MODEL_PROVIDERS[selected_model]
+    provider_name = PROVIDER_NAMES[provider]
+    call = {
+        "openai": call_openai,
+        "anthropic": call_claude,
+        "google": call_gemini,
+    }[provider]
+
+    system_prompt = SYSTEM_PROMPTS[prompt_version]
+    if extra_instructions:
+        system_prompt = system_prompt.rstrip() + "\n\n" + extra_instructions.strip() + "\n"
+
     start = time.perf_counter()
-    response = client.responses.create(
-        model=selected_model,
-        instructions=SYSTEM_PROMPTS[prompt_version],
-        input=user_prompt,
-        text={
-            "format": {
-                "type": "json_schema",
-                "name": "life_area_emotional_assessment",
-                "strict": True,
-                "schema": ASSESSMENT_SCHEMA,
-            }
-        },
+    output_text, input_tokens, output_tokens = call(
+        selected_model, system_prompt, user_prompt
     )
     latency = time.perf_counter() - start
 
-    output_text = response.output_text
     if not output_text:
-        raise ValueError("The OpenAI API returned an empty assessment.")
+        raise ValueError(f"The {provider_name} API returned an empty assessment.")
     try:
         assessment = json.loads(output_text)
     except json.JSONDecodeError as exc:
-        raise ValueError("The OpenAI API did not return valid JSON.") from exc
+        raise ValueError(f"The {provider_name} API did not return valid JSON.") from exc
 
     assessment = validate_assessment(assessment)
-    usage = getattr(response, "usage", None)
-    input_tokens = getattr(usage, "input_tokens", 0) if usage else 0
-    output_tokens = getattr(usage, "output_tokens", 0) if usage else 0
     costs = calculate_estimated_cost(selected_model, input_tokens, output_tokens)
 
     metrics = {
+        "provider": provider,
         "model": selected_model,
         "prompt_version": prompt_version,
         "prompt_name": PROMPT_VERSIONS[prompt_version],
@@ -383,6 +724,7 @@ def analyze_work_anamnesis(
     model=None,
     prompt_version="baseline",
     life_area="Work",
+    additional_notes="",
 ):
     """
     Compatibility name retained for existing router imports.
@@ -397,6 +739,7 @@ def analyze_work_anamnesis(
         relationship_status=relationship_status,
         answers=answers,
         life_area=life_area,
+        additional_notes=additional_notes,
     )
     assessment, metrics = analyze_with_openai(
         user_prompt=user_prompt,
@@ -419,6 +762,7 @@ def analyze_life_area(
     life_area,
     model=None,
     prompt_version="baseline",
+    additional_notes="",
 ):
     """Generic alias for new code; existing Work callers remain compatible."""
     return analyze_work_anamnesis(
@@ -432,4 +776,253 @@ def analyze_life_area(
         model=model,
         prompt_version=prompt_version,
         life_area=life_area,
+        additional_notes=additional_notes,
     )
+
+
+# ---------------------------------------------------------------------------
+# Refinement: user feedback on the first result → final assessment
+# ---------------------------------------------------------------------------
+FEEDBACK_FIT_LABELS = {
+    "yes": "Fits",
+    "partly": "Partly fits",
+    "no": "Does not fit",
+}
+
+REFINEMENT_INSTRUCTIONS = """
+REFINEMENT ROUND
+The user has seen a first assessment and given feedback on how well it
+matches their subjective experience. Produce the FINAL assessment.
+
+1. Re-read all eight answers (Q1–Q8) together with the user's feedback.
+   Treat the free-text refinement as additional first-person evidence and
+   cite it as "F" in main_evidence, just like Q1–Q8.
+2. The user's subjective view matters and may correct a misreading of the
+   answers. However, do not adopt a suggested state automatically: choose it
+   only if the answers and the refinement together support it. If you keep
+   the first primary state, explain respectfully why.
+3. If the user rejected the first result, do not simply repeat it with
+   different wording; reconsider the overall pattern.
+4. In the explanation, begin with one sentence that states what changed
+   compared with the first assessment (or that it was confirmed) and why.
+5. All core principles and output rules from above still apply.
+"""
+
+
+def _summarize_previous_assessment(previous):
+    """Reduce the first assessment to the fields the model needs."""
+    if not isinstance(previous, dict):
+        raise ValueError("The first assessment is missing or invalid.")
+    primary = previous.get("primary_emotional_state")
+    if primary not in CONSCIOUSNESS_LEVELS:
+        raise ValueError("The first assessment has an invalid primary state.")
+    return {
+        "primary_emotional_state": primary,
+        "consciousness_level": CONSCIOUSNESS_LEVELS[primary],
+        "secondary_emotional_states": [
+            s for s in previous.get("secondary_emotional_states", []) if s in CONSCIOUSNESS_LEVELS
+        ][:3],
+        "confidence": previous.get("confidence"),
+        "main_evidence": [str(e) for e in previous.get("main_evidence", [])][:8],
+        "explanation": str(previous.get("explanation", "")),
+        "growth_potentials": [
+            {"state": p.get("state"), "evidence": p.get("evidence", ""), "steps": p.get("steps", [])}
+            for p in previous.get("growth_potentials", []) if isinstance(p, dict)
+        ][:2],
+    }
+
+
+def build_refinement_prompt(base_prompt, previous_assessment, feedback):
+    """Append the first assessment and the user's feedback to the original prompt."""
+    previous = _summarize_previous_assessment(previous_assessment)
+    fit = lambda key: FEEDBACK_FIT_LABELS.get(feedback.get(key), "Not answered")  # noqa: E731
+    suggested = feedback.get("suggested_state")
+    suggested_text = suggested if suggested in CONSCIOUSNESS_LEVELS else "No suggestion"
+    refinement_text = str(feedback.get("refinement_text") or "").strip() or "No additional text."
+
+    parts = [
+        base_prompt.rsplit("Assess the answers according to the system instructions.", 1)[0].rstrip(),
+        "",
+        "FIRST ASSESSMENT (shown to the user)",
+        json.dumps(previous, ensure_ascii=False, indent=2),
+        "",
+        "USER FEEDBACK ON THE FIRST ASSESSMENT",
+        f"Primary state ({previous['primary_emotional_state']}) matches my experience: "
+        f"{fit('fit_primary')}",
+        f"Secondary states match my experience: {fit('fit_secondary')}",
+        f"Explanation and evidence are recognisable to me: {fit('fit_explanation')}",
+        f"State that feels closer to me: {suggested_text}",
+        f"F (refinement in the user's own words): {refinement_text}",
+        "",
+        "Produce the final assessment according to the system instructions.",
+    ]
+    return "\n".join(parts)
+
+
+def refine_assessment(
+    age,
+    gender,
+    occupation,
+    employment_status,
+    education,
+    relationship_status,
+    answers,
+    previous_assessment,
+    feedback,
+    model=None,
+    prompt_version="baseline",
+    life_area="Work",
+    additional_notes="",
+):
+    """
+    Second round: re-assess the eight answers plus the user's feedback with the
+    same model and prompt version as the first assessment.
+    """
+    base_prompt = build_assessment_prompt(
+        age=age,
+        gender=gender,
+        occupation=occupation,
+        employment_status=employment_status,
+        education=education,
+        relationship_status=relationship_status,
+        answers=answers,
+        life_area=life_area,
+        additional_notes=additional_notes,
+    )
+    user_prompt = build_refinement_prompt(base_prompt, previous_assessment, feedback)
+    assessment, metrics = analyze_with_openai(
+        user_prompt=user_prompt,
+        model=model,
+        prompt_version=prompt_version,
+        extra_instructions=REFINEMENT_INSTRUCTIONS,
+    )
+    metrics["life_area"] = life_area
+    metrics["refinement"] = True
+    assessment["metrics"] = metrics
+    return assessment
+
+
+# ---------------------------------------------------------------------------
+# Topic suggestions for the optional free-text field (Q9)
+# ---------------------------------------------------------------------------
+# Model for the suggestions. They are made before the user picks the
+# assessment model, so a fast and cheap model is used by default.
+SUGGESTION_MODEL = os.getenv("SUGGESTION_MODEL", OPENAI_MODEL)
+
+TOPIC_SUGGESTION_PROMPT = """
+You help a user complete a reflective anamnesis about ONE life area.
+The user has answered eight questions. Suggest topics they may want to add
+in an optional free-text field ("anything the questions did not cover").
+
+RULES
+1. Stay strictly within the selected life area (its name, description and
+   keywords). Never suggest topics from other life areas.
+2. Base each topic on something the answers hint at but do not explore
+   (a person, situation, habit, wish or feeling mentioned in passing), or on
+   an aspect of this life area the eight questions do not cover.
+3. Do not repeat what is already answered in depth.
+4. topic: 2–5 words. question: one short, open, nonjudgmental question
+   (max. 20 words) that invites the user to write about it.
+5. No diagnoses, no assessment of the emotional state, no assumptions based
+   on demographics. Do not invent facts about the user.
+6. Return 3 to 5 topics as JSON matching the schema. No Markdown.
+"""
+
+TOPIC_SUGGESTION_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "topics": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "topic": {"type": "string"},
+                    "question": {"type": "string"},
+                },
+                "required": ["topic", "question"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["topics"],
+    "additionalProperties": False,
+}
+
+
+def resolve_life_area_key(life_area):
+    """Internal key for a key, display name or legacy name; '' if unknown."""
+    raw = str(life_area or "").strip().lower()
+    key = raw.replace(" ", "_")
+    aliases = {"work": "work_routine_wellbeing", "housing": "family_security",
+               "wohnsituation": "family_security"}
+    key = aliases.get(raw, aliases.get(key, key))
+    if key in LIFE_AREAS:
+        return key
+    name_to_key = {v["name"].strip().lower(): k for k, v in LIFE_AREAS.items()}
+    return name_to_key.get(raw, "")
+
+
+def suggest_additional_topics(life_area, answers, model=None):
+    """
+    Return {"topics": [{"topic", "question"}], "metrics": {...}} with 3–5
+    topic ideas for the optional Q9 field, derived from the eight answers.
+    """
+    key = resolve_life_area_key(life_area)
+    if not key:
+        raise ValueError(f"Unsupported life area: {life_area}")
+    if not isinstance(answers, (list, tuple)) or len(answers) != 8:
+        raise ValueError("Eight answers are required for topic suggestions.")
+
+    selected_model = model or SUGGESTION_MODEL
+    if selected_model not in MODEL_PROVIDERS:
+        selected_model = "gpt-5-mini"
+    area = LIFE_AREAS[key]
+    parts = [
+        f"Selected life area: {area['name']}",
+        f"Description: {area['description']}",
+        f"Keywords: {', '.join(area['keywords'])}",
+        "",
+        "ANSWERS",
+        "",
+    ]
+    for i, (question, answer) in enumerate(zip(QUESTIONS[key], answers), start=1):
+        parts.extend([f"Q{i}: {question}", f"Answer: {str(answer).strip()}", ""])
+    parts.append("Suggest topics according to the rules.")
+
+    call = {"openai": call_openai, "anthropic": call_claude, "google": call_gemini}[
+        MODEL_PROVIDERS[selected_model]
+    ]
+    start = time.perf_counter()
+    output_text, input_tokens, output_tokens = call(
+        selected_model,
+        TOPIC_SUGGESTION_PROMPT,
+        "\n".join(parts),
+        schema=TOPIC_SUGGESTION_SCHEMA,
+        schema_name="anamnesis_topic_suggestions",
+    )
+    latency = time.perf_counter() - start
+    try:
+        data = json.loads(output_text or "")
+    except json.JSONDecodeError as exc:
+        raise ValueError("The topic suggestions were not valid JSON.") from exc
+
+    topics, seen = [], set()
+    for item in data.get("topics", []) if isinstance(data, dict) else []:
+        if not isinstance(item, dict):
+            continue
+        topic = " ".join(str(item.get("topic", "")).split())[:60]
+        question = " ".join(str(item.get("question", "")).split())[:200]
+        if topic and question and topic.lower() not in seen:
+            topics.append({"topic": topic, "question": question})
+            seen.add(topic.lower())
+    costs = calculate_estimated_cost(selected_model, input_tokens, output_tokens)
+    return {
+        "topics": topics[:5],
+        "metrics": {
+            "model": selected_model,
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "latency_ms": round(latency * 1000, 2),
+            "total_cost": costs["total_cost"],
+        },
+    }
