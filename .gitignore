@@ -18,3 +18,7 @@ venv/
 
 # OS
 .DS_Store
+# Local data (personal answers, copyrighted source texts, vector store)
+/letting_go.db
+backend/data/knowledge_base.json
+backend/data/chroma_db/

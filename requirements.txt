@@ -1,5 +1,9 @@
 fastapi[standard]
-psycopg2-binary
 python-multipart
-openai
 python-dotenv
+openai
+chromadb
+
+# Optional: only needed for Claude or Gemini models
+anthropic
+google-genai
